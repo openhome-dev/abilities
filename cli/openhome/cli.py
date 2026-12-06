@@ -34,8 +34,9 @@ from typing import Any
 
 from .abilities import VALID_CATEGORIES
 from .client import OpenHomeClient
-from .config import Config
+from .config import Config, clear_login
 from .errors import (
+    ApiError,
     ApiKeyRejected,
     ConnectionLost,
     DeviceNotFound,
@@ -45,6 +46,7 @@ from .errors import (
     OpenHomeError,
     ScanFailed,
     SessionExpiredError,
+    SessionRevokedError,
     WifiFailed,
 )
 from . import local
@@ -128,20 +130,59 @@ def cmd_login(args: argparse.Namespace) -> int:
     cfg = Config.from_env(api_key=api_key, jwt=args.jwt)
     client = OpenHomeClient(cfg)
     try:
-        client.verify_api_key()
+        # Creating the session checks the key; get_user then proves the new
+        # session works before anything is saved.
+        client.create_session()
+        user = client.get_user()
+    except ApiError as exc:
+        _err(f"Could not log in: {_login_refusal(exc)}")
+        return 1
     except OpenHomeError as exc:
-        _err(f"Could not verify API key: {exc}")
+        _err(f"Could not log in: {exc}")
         return 1
     path = cfg.save()
-    print(f"✓ API key verified and saved to {path}")
+    print(f"✓ Logged in as {user.describe()}")
+    print(f"  Saved to {path}")
     if args.jwt:
         print("✓ Session token (JWT) saved.")
-    else:
-        print(
-            "note: no JWT set. Saving/uploading abilities currently needs one — "
-            "set OPENHOME_JWT or pass --jwt until the backend accepts the API key."
-        )
     return 0
+
+
+def _login_refusal(exc: ApiError) -> str:
+    if str(exc.code) == "403":
+        if "not active" in exc.message.lower():
+            return "this account is disabled."
+        return "that API key wasn't recognised."
+    return str(exc)
+
+
+def _check_session() -> None:
+    """Before a command that sends only the API key (voice, Local Link, DevKit),
+    make sure this terminal is still logged in. A logged-out session raises
+    SessionRevokedError, which main() handles."""
+    try:
+        OpenHomeClient().verify_api_key()
+    except SessionRevokedError:
+        raise
+    except OpenHomeError:
+        pass  # the command itself reports key or connection problems
+
+
+def _logged_out(exc: SessionRevokedError, args: argparse.Namespace) -> int:
+    """The server logged this terminal out: forget the login, then offer a new one."""
+    clear_login(exc.sid)
+    _err("This terminal was logged out.")
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if args.command == "login" or not interactive:
+        _err("Run `openhome login` to sign in again.")
+        return 2
+    print("Log in again to keep using the OpenHome CLI.")
+    try:
+        if cmd_login(argparse.Namespace(api_key=None, jwt=None)) == 0:
+            print("Now run your command again.")
+    except (KeyboardInterrupt, EOFError):
+        print()
+    return 2
 
 
 def cmd_agents(args: argparse.Namespace) -> int:
@@ -500,6 +541,7 @@ def _build_call_logger():
 
 
 def cmd_call(args: argparse.Namespace) -> int:
+    _check_session()
     client = OpenHomeClient()
     # Default to agent "0" (the account's default agent) when none is given.
     agent_id = args.agent or client.config.agent_id or "0"
@@ -538,6 +580,7 @@ def cmd_call(args: argparse.Namespace) -> int:
 
 
 def cmd_chat(args: argparse.Namespace) -> int:
+    _check_session()
     client = OpenHomeClient()
     agent_id = args.agent or client.config.agent_id
     if not agent_id:
@@ -590,6 +633,8 @@ def cmd_chat(args: argparse.Namespace) -> int:
 
 def cmd_local(args: argparse.Namespace) -> int:
     action = args.local_action
+    if action in ("run", "start"):
+        _check_session()
     if action == "run":
         return local.run_worker(
             OpenHomeClient().config,
@@ -1039,14 +1084,21 @@ async def _devkit_wifi(kit) -> str | None:
         return net.ssid
 
 
+_LOGGED_OUT = "This computer was logged out."
+
+
 def _lookup_account(api_key: str):
     """Return ``(user, None)``, or ``(None, reason)`` with a reason safe to show."""
     from .client import OpenHomeClient
-    from .errors import ApiError
 
     try:
         client = OpenHomeClient(Config.from_env(api_key=api_key))
         return client.get_user(), None
+    except SessionRevokedError as exc:
+        # DevKit onboarding doesn't need this computer's login: forget it and
+        # let the caller ask for a key instead.
+        clear_login(exc.sid)
+        return None, _LOGGED_OUT
     except ApiError as exc:
         if str(exc.code) in ("401", "403"):
             return None, "That API key wasn't recognised."
@@ -1084,12 +1136,15 @@ async def _devkit_api_key(
     elif saved:
         async with _spinner("Checking your saved account"):
             user, error = await _lookup_account_bounded(saved)
-        print(f"  Key       : {_mask(saved)}")
-        if user:
+        if error == _LOGGED_OUT:
+            print(f"  {_LOGGED_OUT} Paste a key below.")
+        elif user:
+            print(f"  Key       : {_mask(saved)}")
             print(f"  Account   : {user.describe()}")
             if await _ask(_confirm, "\n  Use this account?"):
                 key = saved
         else:
+            print(f"  Key       : {_mask(saved)}")
             print(f"  Account   : {error}")
             if await _ask(_confirm, "\n  Use the saved key anyway?"):
                 key = saved
@@ -1371,6 +1426,8 @@ def cmd_devkit(args: argparse.Namespace) -> int:
         devkit.enable_trace(lambda line: print(line, file=sys.stderr, flush=True))
     saved_tty = _save_terminal()
     try:
+        if action == "status":
+            _check_session()
         if action == "onboard":
             return asyncio.run(_devkit_onboard(args))
         if action == "status":
@@ -1392,7 +1449,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_login = sub.add_parser("login", help="Save and verify your API key")
+    p_login = sub.add_parser("login", help="Log this terminal in with your API key")
     p_login.add_argument("--api-key", help="API key (else prompted)")
     p_login.add_argument("--jwt", help="Browser session token for save/upload endpoints")
     p_login.set_defaults(func=cmd_login)
@@ -1580,6 +1637,8 @@ def main(argv: list[str] | None = None) -> int:
         _err(str(exc))
         _err("Re-grab your JWT: copy(localStorage.getItem('access_token')) on app.openhome.com")
         return 2
+    except SessionRevokedError as exc:
+        return _logged_out(exc, args)
     except OpenHomeError as exc:
         _err(str(exc))
         return 1
