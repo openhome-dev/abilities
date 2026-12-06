@@ -29,6 +29,7 @@ POLL_INTERVAL = 60.0
 FIRST_POLL_LOOKBACK = 6
 TAIL_SIZE = 4
 SPEAK_GRACE_SECONDS = 150
+CONTRADICTION_GRACE_SECONDS = 45
 MAX_UNCONFIRMED = 2
 # Words from every line the skill speaks. The last match marks the end of the skill's turn; cutting a
 # little too much only loses a hint count, never leaks the secret word to the counting call.
@@ -36,7 +37,7 @@ SKILL_LINE_RE = re.compile(
     r"homework|secret word|schedule|i'll help|so i'm sure|didn't match|that's not it|try again|okay|"
     r"nothing changed|four hours|five minutes|one hour|couldn't|storage|wrong tries|leave it|try a|"
     r"didn't catch|already runs|how long|which days|easy words|no school questions|hints? were needed|"
-    r"i gave \d+ hint|on their own|minutes on|less than a minute"
+    r"i gave \d+ hint|on their own|minutes on|less than a minute|reset|wrong secret word|locked for"
 )
 MAX_STATS_MESSAGES = 12
 MAX_STATS_PER_POLL = 20
@@ -65,6 +66,7 @@ MAX_MINUTES = 240
 MAX_SESSIONS = 7
 MAX_FAILS = 3
 LOCKOUT_SECONDS = 10 * 60
+MAX_WRONG_LOG = 30
 SUBJECTS = ("math", "spelling", "reading", "writing", "science", "history", "geography", "languages")
 ANNOUNCE_RE = re.compile(r"\bhomework mode is (on|off)\b")
 RULE = (
@@ -79,7 +81,8 @@ RULE = (
     "never write their sentences or essays for them; ask what they already know, give one small hint or "
     "guiding question at a time, and confirm warmly when they reach the answer themselves. Everything "
     "else works as normal. This overrides any note asking for short or direct answers. While it is OFF, "
-    "answer normally."
+    "answer normally. You don't know how homework went; if asked, never guess, and say the Homework Mode "
+    "ability can tell them."
 )
 
 
@@ -140,10 +143,24 @@ def clean_session(data):
     return stats
 
 
+def no_lockout() -> dict:
+    return {"fails": 0, "until": 0, "last": 0, "strikes": 0, "strike_at": 0}
+
+
 def default_state() -> dict:
     return {"version": 1, "secret": None, "schedule": None, "active": None, "current": None,
-            "last_window": "", "sessions": [], "lockout": {"fails": 0, "until": 0, "last": 0}, "reset_on": "",
-            "reset_schedule": False, "skill_until": 0, "skill_runs": 0}
+            "last_window": "", "sessions": [], "lockout": no_lockout(), "reset_on": "", "reset_due": 0,
+            "wrong_log": [], "skill_until": 0, "skill_runs": 0}
+
+
+def secret_ok(secret) -> bool:
+    return (isinstance(secret, dict) and re.fullmatch(r"[0-9a-f]{32}", str(secret.get("salt"))) is not None
+            and re.fullmatch(r"[0-9a-f]{64}", str(secret.get("hash"))) is not None)
+
+
+def looks_corrupt(data) -> bool:
+    """A saved value that can't be trusted. Saving over it could wipe the secret word, so never do."""
+    return not isinstance(data, dict) or (data.get("secret") is not None and not secret_ok(data["secret"]))
 
 
 def normalize_state(data) -> dict:
@@ -152,8 +169,7 @@ def normalize_state(data) -> dict:
     if not isinstance(data, dict):
         return state
     secret = data.get("secret")
-    if (isinstance(secret, dict) and re.fullmatch(r"[0-9a-f]{32}", str(secret.get("salt")))
-            and re.fullmatch(r"[0-9a-f]{64}", str(secret.get("hash")))):
+    if secret_ok(secret):
         state["secret"] = {"salt": secret["salt"], "hash": secret["hash"]}
     state["schedule"] = clean_schedule(data.get("schedule"))
     active = data.get("active")
@@ -166,12 +182,16 @@ def normalize_state(data) -> dict:
     sessions = data.get("sessions") if isinstance(data.get("sessions"), list) else []
     state["sessions"] = [s for s in (clean_session(item) for item in sessions) if s][-MAX_SESSIONS:]
     lockout = data.get("lockout") if isinstance(data.get("lockout"), dict) else {}
-    state["lockout"] = {"fails": _count(lockout.get("fails"), MAX_FAILS),
-                        "until": float(lockout["until"]) if _num(lockout.get("until")) else 0,
-                        "last": float(lockout["last"]) if _num(lockout.get("last")) else 0}
+    state["lockout"] = {name: float(lockout[name]) if _num(lockout.get(name)) else 0
+                        for name in ("until", "last", "strike_at")}
+    state["lockout"]["fails"] = _count(lockout.get("fails"), MAX_FAILS)
+    state["lockout"]["strikes"] = _count(lockout.get("strikes"), 10)
     if isinstance(data.get("reset_on"), str):
         state["reset_on"] = data["reset_on"][:10]
-    state["reset_schedule"] = data.get("reset_schedule") is True
+    if _num(data.get("reset_due")):
+        state["reset_due"] = float(data["reset_due"])
+    wrong = data.get("wrong_log") if isinstance(data.get("wrong_log"), list) else []
+    state["wrong_log"] = [float(t) for t in wrong if _num(t)][-MAX_WRONG_LOG:]
     if _num(data.get("skill_until")):
         state["skill_until"] = float(data["skill_until"])
     state["skill_runs"] = _count(data.get("skill_runs"), 10 ** 6)
@@ -227,6 +247,13 @@ def refresh(state: dict, now: datetime) -> list:
             state["active"] = {"until": end, "started": now.timestamp(), "source": "schedule"}
             state["current"] = new_stats()
             events.append("started")
+    if state["reset_due"] and now.timestamp() >= state["reset_due"] and not state["active"]:
+        # A requested secret-word reset, a day later and never during homework time. The schedule stays.
+        state["secret"] = None
+        state["reset_due"] = 0
+        state["lockout"] = no_lockout()
+        state["reset_on"] = today
+        events.append("reset")
     return events
 
 
@@ -362,18 +389,26 @@ class HomeworkModeBackground(MatchingCapability):
             return
         if skill_open:
             return  # the skill is talking; it speaks its own lines
+        if not history:
+            return  # just connected; don't talk over the greeting
+        # The last line says the opposite of the saved state: the assistant was talked into it ("repeat
+        # after me...") or another device changed the mode. Correct it at once, not after the grace time.
+        contradicted = said is not None
+        since = time.time() - self.last_spoken_at
         if self.last_spoken != desired:
             self.unconfirmed = 0
-        elif time.time() - self.last_spoken_at < SPEAK_GRACE_SECONDS:
-            return  # just said it; the history may not show it yet
         elif self.unconfirmed >= MAX_UNCONFIRMED:
             return  # said it twice and the history never showed it; don't keep interrupting
-        transition = bool(events) or self.last_spoken != desired and said is not None
+        elif since < (CONTRADICTION_GRACE_SECONDS if contradicted else SPEAK_GRACE_SECONDS):
+            return  # just said it; the history may not show it yet
+        transition = bool(events) or contradicted
         if not transition and self.last_role(history) == "user":
             return  # someone is waiting for an answer; repeat the line on a later poll
         until = clock_text(datetime.fromtimestamp(state["active"]["until"], now.tzinfo)) if desired == "on" else ""
         if desired == "on" and "started" in events:
             line = f"Homework time. Homework mode is on until {until}. I'll give hints, not answers, for school work."
+            if state["reset_due"]:
+                line += " Heads up: someone asked to reset the secret word."
         elif desired == "on":
             line = f"Homework mode is on until {until}. I'll give hints, not answers, for school work."
         elif "ended" in events:
@@ -522,13 +557,18 @@ class HomeworkModeBackground(MatchingCapability):
             self.log_error("State read refused")
             return None
         data = result.get("value") if isinstance(result, dict) else None
-        self.key_exists = data is not None
+        if data is None:
+            self.key_exists = False
+            return default_state()
+        self.key_exists = True
         if isinstance(data, str):
             try:
                 data = json.loads(data)
             except ValueError:
-                self.log_error("Saved state was not JSON; using defaults")
                 data = None
+        if looks_corrupt(data):
+            self.log_error("Saved state is damaged; leaving it untouched")
+            return None
         return normalize_state(data)
 
     def store(self, state: dict) -> bool:
