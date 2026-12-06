@@ -142,7 +142,7 @@ def clean_session(data):
 
 def default_state() -> dict:
     return {"version": 1, "secret": None, "schedule": None, "active": None, "current": None,
-            "last_window": "", "sessions": [], "lockout": {"fails": 0, "until": 0}, "reset_on": "",
+            "last_window": "", "sessions": [], "lockout": {"fails": 0, "until": 0, "last": 0}, "reset_on": "",
             "reset_schedule": False, "skill_until": 0, "skill_runs": 0}
 
 
@@ -167,7 +167,8 @@ def normalize_state(data) -> dict:
     state["sessions"] = [s for s in (clean_session(item) for item in sessions) if s][-MAX_SESSIONS:]
     lockout = data.get("lockout") if isinstance(data.get("lockout"), dict) else {}
     state["lockout"] = {"fails": _count(lockout.get("fails"), MAX_FAILS),
-                        "until": float(lockout["until"]) if _num(lockout.get("until")) else 0}
+                        "until": float(lockout["until"]) if _num(lockout.get("until")) else 0,
+                        "last": float(lockout["last"]) if _num(lockout.get("last")) else 0}
     if isinstance(data.get("reset_on"), str):
         state["reset_on"] = data["reset_on"][:10]
     state["reset_schedule"] = data.get("reset_schedule") is True
@@ -267,6 +268,7 @@ class HomeworkModeBackground(MatchingCapability):
     unconfirmed: int = 0
     skill_runs_seen: int = -1
     skill_was_open: bool = False
+    key_exists: bool = False
 
     # Do not change following tag of register capability
     # {{register capability}}
@@ -283,6 +285,7 @@ class HomeworkModeBackground(MatchingCapability):
         self.unconfirmed = 0
         self.skill_runs_seen = -1
         self.skill_was_open = False
+        self.key_exists = False
         self.worker.session_tasks.create(self.watch_loop())
 
     # ------------------------------------------------------------------ logging
@@ -422,6 +425,7 @@ class HomeworkModeBackground(MatchingCapability):
             for end in range(len(parts), size - 1, -1):
                 if parts[end - size:end] == self.tail:
                     return end
+            return len(history)  # lost our place: skip this stretch rather than count anything twice
         return max(0, len(history) - FIRST_POLL_LOOKBACK)
 
     def new_messages(self, history: list) -> list:
@@ -513,10 +517,12 @@ class HomeworkModeBackground(MatchingCapability):
             return None
         if isinstance(result, dict) and result.get("success") is False:
             if "not exist" in str(result.get("detail") or "").lower():
+                self.key_exists = False
                 return default_state()
             self.log_error("State read refused")
             return None
         data = result.get("value") if isinstance(result, dict) else None
+        self.key_exists = data is not None
         if isinstance(data, str):
             try:
                 data = json.loads(data)
@@ -526,15 +532,30 @@ class HomeworkModeBackground(MatchingCapability):
         return normalize_state(data)
 
     def store(self, state: dict) -> bool:
-        """create_key first; update_key only if the key already exists (it does nothing on a missing key)."""
+        """update_key when the last read found the key, else create_key; each falls back to the other.
+
+        Updating first matters on a full account: create_key can answer "Maximum of 10 records" even
+        for a key that already exists.
+        """
         try:
-            created = self.capability_worker.create_key(STATE_KEY, state)
-            if isinstance(created, dict) and created.get("success"):
-                return True
-            detail = str(created.get("detail") or "").lower() if isinstance(created, dict) else ""
-            if "exist" in detail:
+            if self.key_exists:
                 updated = self.capability_worker.update_key(STATE_KEY, state)
                 if isinstance(updated, dict) and updated.get("success"):
+                    return True
+                detail = str(updated.get("detail") or "").lower() if isinstance(updated, dict) else ""
+                if "not exist" not in detail:
+                    self.log_error("State not saved")
+                    return False
+                self.key_exists = False
+            created = self.capability_worker.create_key(STATE_KEY, state)
+            if isinstance(created, dict) and created.get("success"):
+                self.key_exists = True
+                return True
+            detail = str(created.get("detail") or "").lower() if isinstance(created, dict) else ""
+            if "already exist" in detail:
+                updated = self.capability_worker.update_key(STATE_KEY, state)
+                if isinstance(updated, dict) and updated.get("success"):
+                    self.key_exists = True
                     return True
         except Exception as error:
             self.log_error(f"Save failed: {type(error).__name__}")

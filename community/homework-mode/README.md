@@ -23,7 +23,7 @@ Only the grown-up's secret word can end it early. Asking the assistant, or sayin
 Avoid plain "homework" as a trigger, because then your child's homework questions would open the ability instead of reaching the assistant. If that happens anyway, the ability says "Go ahead and ask me again, and I'll help." and steps aside. It does the same for anything that isn't about Homework Mode.
 
 ## Setup
-Nothing to set up. The first time someone turns it on (or sets a schedule), it asks for a secret word only grown-ups know, and asks once more to be sure it heard right. Do this when your child isn't listening. The word is stored only as a salted SHA-256 hash, never as text.
+Nothing to set up. The first time someone turns it on (or sets a schedule), it asks for a secret word only grown-ups know, and asks once more to be sure it heard right. Do this when your child isn't listening. Homework Mode stores the word only as a salted SHA-256 hash. Because you say it out loud, it is also in that conversation's history, so from the moment the word comes up the assistant is told never to repeat it. Starting a new conversation afterwards clears it from the history.
 
 ## How It Works
 **Turn it on:** "homework mode for an hour", "homework time until half past five", or just "homework mode" (it asks how long). It runs for 5 minutes to 4 hours and takes effect at once: "Homework mode is on until 5:40 pm. I'll give hints, not answers, for school work."
@@ -32,7 +32,7 @@ Nothing to set up. The first time someone turns it on (or sets a schedule), it a
 
 **More time:** "add half an hour". No secret word is needed, because more homework time is never a risk. It never runs more than 4 hours from now.
 
-**End it early:** "turn off homework mode" asks "What's the secret word?". You can also say it in one go: "end homework mode, the secret word is blue tiger". A wrong word gets "That's not it. Homework mode stays on until 6 pm." After three wrong tries it locks for ten minutes. Changing or clearing the schedule needs the word too.
+**End it early:** "turn off homework mode" asks "What's the secret word?". You can also say it in one go: "end homework mode, the secret word is blue tiger". A wrong word gets "That's not it. Homework mode stays on until 6 pm." After three wrong tries within an hour it locks for ten minutes. Changing or clearing the schedule needs the word too.
 
 **When time is up:** "Homework time's over. Homework mode is off. Nice work today."
 
@@ -57,7 +57,8 @@ OpenHome lets an ability add one fixed rule to the assistant's prompt for the cu
 - **One Context Storage key, `homework_mode`:** the hashed secret word, the schedule, the current window and the last 7 recaps. OpenHome allows 10 keys per account. If yours are all used, it says storage is full instead of pretending to turn on.
 - **Recaps keep only numbers and subject names** from a fixed list (math, spelling, reading, writing, science, history, geography, languages). Never your child's words.
 - **Logs never contain** the secret word or anything anyone said.
-- **The assistant is told** never to repeat or hint at the secret word.
+- **The assistant is told** never to repeat or hint at the secret word, in every conversation where the word is spoken or the mode is on.
+- **OpenHome's own Memory** (Settings, Profile) may note that you use Homework Mode and when, like any routine. In testing it kept the schedule but not the secret word. You can check or delete any memory there.
 
 ## Limits
 - **Not a filter:** it shapes how the assistant answers school-work questions. It is not a content filter, and a determined child could still find answers elsewhere.

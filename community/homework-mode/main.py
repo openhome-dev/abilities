@@ -37,6 +37,7 @@ TAG = "[HomeworkMode]"
 MAX_TURNS = 8
 SKILL_HOLD_SECONDS = 5 * 60
 DEFAULT_DAYS = [0, 1, 2, 3, 4]
+FAIL_MEMORY_SECONDS = 60 * 60  # wrong tries further apart than this don't add up to a lockout
 
 INTENTS = ("open", "start", "stop", "extend", "schedule", "clear_schedule", "recap", "status",
            "change_word", "forgot_word", "help", "exit", "other")
@@ -77,7 +78,8 @@ Reply with ONLY JSON, no markdown:
   change_word, forgot_word, help, exit, other>",
  "minutes": null or a whole number, "until": null or "HH:MM" (24h),
  "days": null or a list of weekday numbers (Monday 0 ... Sunday 6),
- "start": null or "HH:MM", "end": null or "HH:MM", "word": null or the secret word if they said one}}
+ "start": null or "HH:MM", "end": null or "HH:MM",
+ "word": null or the current secret word if they said it to unlock something, never a new word they want}}
 - open: only the name, like "homework mode" or "homework time", with nothing else asked.
 - start: turn it on now. "for an hour" is minutes 60; "until six" in the afternoon is until "18:00".
 - stop: end or turn off Homework Mode now.
@@ -95,6 +97,7 @@ Examples:
 "give them twenty more minutes" -> {{"intent": "extend", "minutes": 20}}
 "homework mode every school day from four to six" -> {{"intent": "schedule", "days": [0,1,2,3,4],
  "start": "16:00", "end": "18:00"}}
+"change the secret word to red fox" -> {{"intent": "change_word", "word": null}}
 "no more homework schedule" -> {{"intent": "clear_schedule"}}
 "how did homework go" -> {{"intent": "recap"}}
 "is homework mode on" -> {{"intent": "status"}}
@@ -194,7 +197,7 @@ def clean_session(data):
 
 def default_state() -> dict:
     return {"version": 1, "secret": None, "schedule": None, "active": None, "current": None,
-            "last_window": "", "sessions": [], "lockout": {"fails": 0, "until": 0}, "reset_on": "",
+            "last_window": "", "sessions": [], "lockout": {"fails": 0, "until": 0, "last": 0}, "reset_on": "",
             "reset_schedule": False, "skill_until": 0, "skill_runs": 0}
 
 
@@ -219,7 +222,8 @@ def normalize_state(data) -> dict:
     state["sessions"] = [s for s in (clean_session(item) for item in sessions) if s][-MAX_SESSIONS:]
     lockout = data.get("lockout") if isinstance(data.get("lockout"), dict) else {}
     state["lockout"] = {"fails": _count(lockout.get("fails"), MAX_FAILS),
-                        "until": float(lockout["until"]) if _num(lockout.get("until")) else 0}
+                        "until": float(lockout["until"]) if _num(lockout.get("until")) else 0,
+                        "last": float(lockout["last"]) if _num(lockout.get("last")) else 0}
     if isinstance(data.get("reset_on"), str):
         state["reset_on"] = data["reset_on"][:10]
     state["reset_schedule"] = data.get("reset_schedule") is True
@@ -299,6 +303,19 @@ def _clean_untrusted(text: str) -> str:
     return (text or "").replace("<<<", " ").replace(">>>", " ")
 
 
+def no_lockout() -> dict:
+    return {"fails": 0, "until": 0, "last": 0}
+
+
+def whole_minutes(value):
+    """Minutes from the router as a whole number of at least 1, or None. Accepts "20" as well as 20."""
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if not _num(value) or value <= 0:
+        return None
+    return max(1, int(round(value)))
+
+
 def spoken_list(items: list) -> str:
     if len(items) <= 1:
         return "".join(items)
@@ -349,6 +366,7 @@ class HomeworkModeCapability(MatchingCapability):
     tz_name: str = ""
     rule_added: bool = False
     storage_full: bool = False
+    key_exists: bool = False
 
     # Do not change following tag of register capability
     # {{register capability}}
@@ -360,6 +378,7 @@ class HomeworkModeCapability(MatchingCapability):
         self.tz_name = ""
         self.rule_added = False
         self.storage_full = False
+        self.key_exists = False
         self.worker.session_tasks.create(self.run())
 
     # ------------------------------------------------------------------ logging
@@ -491,11 +510,10 @@ class HomeworkModeCapability(MatchingCapability):
                 f"Homework mode is on until {clock_text(self.moment(current))}. Say add half an hour for more time.")
             return
         if not until and not problem and not asked:
-            answer = await self.ask("For how long? Say something like an hour, or until 6.")
-            if not answer:
-                return
-            route = self.route(answer, state)
-            until, problem = self.until_from(route, now)
+            # Ask the way a bare "homework mode" does, so "not right now" leaves it off instead of
+            # starting a default hour.
+            await self.do_open(route, state)
+            return
         if problem == "too_long":
             await self.say("The longest I can do is four hours. Try a shorter time.")
             return
@@ -563,8 +581,8 @@ class HomeworkModeCapability(MatchingCapability):
             await self.say(
                 "Homework mode isn't running right now. Say homework mode for an hour to start it.")
             return
-        minutes = route.get("minutes")
-        if not _num(minutes) or minutes <= 0:
+        minutes = whole_minutes(route.get("minutes"))
+        if not minutes:
             target = self.clock_target(route.get("until"), now)
             if target:
                 if target.timestamp() <= state["active"]["until"]:
@@ -574,7 +592,7 @@ class HomeworkModeCapability(MatchingCapability):
                 return
             minutes = 30
         current = self.moment(state["active"]["until"])
-        await self.extend_to(current + timedelta(minutes=int(min(minutes, MAX_MINUTES))), now)
+        await self.extend_to(current + timedelta(minutes=min(minutes, MAX_MINUTES)), now)
 
     async def do_stop(self, route: dict, state: dict):
         now = self.local_now()
@@ -589,7 +607,7 @@ class HomeworkModeCapability(MatchingCapability):
         def change(s: dict) -> bool:
             if s["active"]:
                 finish_session(s, now, ended_early=True)
-            s["lockout"] = {"fails": 0, "until": 0}
+            s["lockout"] = no_lockout()
             return True
 
         if not self.mutate(change):
@@ -698,10 +716,12 @@ class HomeworkModeCapability(MatchingCapability):
 
     def reset_note(self, state: dict, now: datetime) -> str:
         """Told to the grown-up in every recap and status for a week, so a reset is never quiet."""
-        if not state["reset_on"] or self.days_ago(state["reset_on"], now) > 7:
+        if not state["reset_on"] or self.days_ago(state["reset_on"], now) >= 7:
             return ""
         what = "secret word and the schedule were" if state["reset_schedule"] else "secret word was"
-        return f" Heads up: the {what} reset {self.day_word(state['reset_on'], now).lower()}."
+        day = self.day_word(state["reset_on"], now)
+        day = "on " + day[3:] if day.startswith("On ") else day.lower()
+        return f" Heads up: the {what} reset {day}."
 
     async def do_status(self, route: dict, state: dict):
         now = self.local_now()
@@ -717,7 +737,8 @@ class HomeworkModeCapability(MatchingCapability):
         await self.say(line + self.reset_note(state, now))
 
     async def do_change_word(self, route: dict, state: dict):
-        if state["secret"] and not await self.check_word(state, route, "The secret word stays the same."):
+        unlock = dict(route, word=None)  # "change it to red fox" names the NEW word; always ask for the old one
+        if state["secret"] and not await self.check_word(state, unlock, "The secret word stays the same."):
             return
         new_secret = await self.setup_secret(changing=True)
         if not new_secret:
@@ -725,7 +746,7 @@ class HomeworkModeCapability(MatchingCapability):
 
         def change(s: dict) -> bool:
             s["secret"] = new_secret
-            s["lockout"] = {"fails": 0, "until": 0}
+            s["lockout"] = no_lockout()
             return True
 
         if self.mutate(change):
@@ -756,7 +777,7 @@ class HomeworkModeCapability(MatchingCapability):
             s["reset_schedule"] = bool(s["schedule"])
             s["secret"] = None
             s["schedule"] = None
-            s["lockout"] = {"fails": 0, "until": 0}
+            s["lockout"] = no_lockout()
             s["reset_on"] = now.strftime("%Y-%m-%d")
             return True
 
@@ -774,6 +795,7 @@ class HomeworkModeCapability(MatchingCapability):
     # ------------------------------------------------------------------ secret word
 
     async def setup_secret(self, changing: bool = False):
+        self.add_rule()  # the word will sit in this session's history; RULE says never to repeat it
         prompt = ("What's the new secret word?" if changing else
                   "First, pick a secret word only grown-ups know. You'll need it to end homework mode early. "
                   "What's the word?")
@@ -803,6 +825,7 @@ class HomeworkModeCapability(MatchingCapability):
         """True if the secret word is given. Three wrong tries lock it for ten minutes."""
         if not state["secret"]:
             return True
+        self.add_rule()  # the word may be spoken now (or already was, in the request)
         offered, heard = route.get("word"), str(route.get("heard") or "")
         lock = state["lockout"]
         if lock["until"] > time.time():
@@ -823,13 +846,23 @@ class HomeworkModeCapability(MatchingCapability):
                 return False
             key = secret_key(answer)
         if secret_matches(state["secret"], key):
+            if lock["fails"]:
+                def clear(s: dict) -> bool:
+                    s["lockout"] = no_lockout()
+                    return True
+
+                self.mutate(clear)  # best effort; a stale count only matters within the hour
             return True
 
         def change(s: dict) -> bool:
-            fails = s["lockout"]["fails"] if s["lockout"]["until"] <= time.time() else 0
-            fails = fails + 1
-            s["lockout"] = {"fails": 0 if fails >= MAX_FAILS else fails,
-                            "until": time.time() + LOCKOUT_SECONDS if fails >= MAX_FAILS else 0}
+            now_ts = time.time()
+            old = s["lockout"]
+            recent = old["until"] <= now_ts and now_ts - old.get("last", 0) < FAIL_MEMORY_SECONDS
+            fails = (old["fails"] if recent else 0) + 1
+            if fails >= MAX_FAILS:
+                s["lockout"] = {"fails": 0, "until": now_ts + LOCKOUT_SECONDS, "last": 0}
+            else:
+                s["lockout"] = {"fails": fails, "until": 0, "last": now_ts}
             return True
 
         saved = self.mutate(change)
@@ -851,6 +884,7 @@ class HomeworkModeCapability(MatchingCapability):
 
     async def ask(self, prompt: str) -> str:
         """Ask one question. An exit phrase or silence ends the conversation."""
+        self.hold(True)  # keep the daemon quiet (and not counting) for however long this takes
         await self.say(prompt)
         answer = (await self.capability_worker.user_response() or "").strip()
         if not answer:
@@ -864,6 +898,7 @@ class HomeworkModeCapability(MatchingCapability):
 
     async def confirm(self, question: str):
         """Returns (decision, change_text); decision is yes, no, change or exit. Unclear counts as no."""
+        self.hold(True)
         await self.say(question)
         answer = (await self.capability_worker.user_response() or "").strip()
         norm = normalize_speech(answer)
@@ -911,10 +946,10 @@ class HomeworkModeCapability(MatchingCapability):
 
     def until_from(self, route: dict, now: datetime):
         """(end time, problem) from minutes or a clock time; problem is too_long, too_short or None."""
-        minutes = route.get("minutes")
+        minutes = whole_minutes(route.get("minutes"))
         until = None
-        if _num(minutes) and minutes > 0:
-            until = now + timedelta(minutes=int(minutes))
+        if minutes:
+            until = now + timedelta(minutes=minutes)
         else:
             until = self.clock_target(route.get("until"), now)
         if not until:
@@ -1059,10 +1094,12 @@ class HomeworkModeCapability(MatchingCapability):
             return None
         if isinstance(result, dict) and result.get("success") is False:
             if "not exist" in str(result.get("detail") or "").lower():
+                self.key_exists = False
                 return default_state()
             self.log_error("State read refused")
             return None
         data = result.get("value") if isinstance(result, dict) else None
+        self.key_exists = data is not None
         if isinstance(data, str):
             try:
                 data = json.loads(data)
@@ -1072,22 +1109,34 @@ class HomeworkModeCapability(MatchingCapability):
         return normalize_state(data)
 
     def store(self, state: dict) -> bool:
-        """create_key first; update_key only if the key already exists.
+        """update_key when the last read found the key, else create_key; each falls back to the other.
 
-        update_key does nothing on a missing key, so it is never trusted when create_key failed for any
-        other reason (for example the account's 10-key limit).
+        Updating first matters on a full account: create_key can answer "Maximum of 10 records" even
+        for a key that already exists. update_key is only tried when the key is known to exist, or
+        create_key said it does.
         """
         try:
+            if self.key_exists:
+                updated = self.capability_worker.update_key(STATE_KEY, state)
+                if isinstance(updated, dict) and updated.get("success"):
+                    return True
+                detail = str(updated.get("detail") or "").lower() if isinstance(updated, dict) else ""
+                if "not exist" not in detail:
+                    self.log_error("State not saved")
+                    return False
+                self.key_exists = False
             created = self.capability_worker.create_key(STATE_KEY, state)
             if isinstance(created, dict) and created.get("success"):
+                self.key_exists = True
                 return True
             detail = str(created.get("detail") or "").lower() if isinstance(created, dict) else ""
-            if "exist" not in detail:
+            if "already exist" not in detail:
                 self.storage_full = "maximum" in detail
                 self.log_error("State not saved: storage full" if self.storage_full else "State not saved")
                 return False
             updated = self.capability_worker.update_key(STATE_KEY, state)
             if isinstance(updated, dict) and updated.get("success"):
+                self.key_exists = True
                 return True
         except Exception as error:
             self.log_error(f"Save failed: {type(error).__name__}")
