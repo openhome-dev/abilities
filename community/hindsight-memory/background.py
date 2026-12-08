@@ -322,13 +322,13 @@ class HindsightMemoryBackground(MatchingCapability):
             if error.code == "not_found":  # bank doesn't exist yet; the first save creates it
                 return
             raise
-        facts, seen = [], set()
+        facts, seen = [], []
         for result in data.get("results") or []:
             text = clean_fact(result.get("text")) if isinstance(result, dict) else ""
-            key = text.rstrip(".").lower()
-            if not text or key in seen:
+            key = fact_words(text)
+            if not text or any(similar(key, other) for other in seen):
                 continue
-            seen.add(key)
+            seen.append(key)
             words = text.split()
             facts.append(" ".join(words[:MAX_FACT_WORDS]) + ("..." if len(words) > MAX_FACT_WORDS else ""))
             if len(facts) >= MAX_FACTS:
@@ -353,6 +353,20 @@ def message_parts(message) -> tuple:
     if isinstance(message, dict):
         return message.get("role"), message.get("content")
     return None, None
+
+
+STOP_WORDS = {"the", "a", "an", "user", "user's", "users", "is", "are", "was", "of", "to", "and"}
+
+
+def fact_words(text: str) -> set:
+    return {w for w in re.findall(r"[a-z0-9']+", text.lower()) if w not in STOP_WORDS}
+
+
+def similar(a: set, b: set) -> bool:
+    """Hindsight can return a fact and a reworded observation of it; treat >=60% word overlap as the same."""
+    if not a or not b:
+        return a == b
+    return len(a & b) / len(a | b) >= 0.6
 
 
 def render_md(facts: list) -> str:

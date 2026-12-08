@@ -7,11 +7,13 @@
 Connects your speaker to your own [Hindsight](https://hindsight.ai) memory bank. It saves your conversations there, and it gives the Agent the memories that matter for what you're talking about right now. Because the bank is yours, your speaker can share one memory with your other agents that use Hindsight (Claude Code, Cursor, Hermes and others).
 
 ## Suggested Trigger Words
-- "hindsight"
+- "hindsight" / "hindsight status"
 - "remember that"
-- "what do you remember about"
-- "forget that"
+- "what do you remember" / "do you remember"
+- "forget that" / "forget my" / "forget about"
 - "pause memory" / "resume memory"
+
+Upload it as a **Skill**. `background.py` starts on its own at the beginning of every session.
 
 ## Setup
 1. **Get a Hindsight bank.** You can use either:
