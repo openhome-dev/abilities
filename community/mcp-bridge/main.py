@@ -97,6 +97,16 @@ NOUN_LIKE_WRITES = {
     "post", "update", "edit", "book", "move", "archive", "reply", "set", "close", "run", "push", "commit",
     "share", "email", "trigger", "sync", "save", "charge", "refund", "clear", "drop", "invite",
 }
+# A name that starts with one of these reads, whatever follows ("get_email", "list_commit_history").
+READ_LEADS = {
+    "get", "list", "search", "find", "read", "fetch", "query", "show", "view", "describe", "lookup",
+    "look", "count", "check", "browse", "download", "export", "retrieve", "preview", "inspect",
+}
+# Nouns after a noun-like verb that make the name a read ("commit_history", "charge_details").
+READ_TAILS = {
+    "history", "details", "detail", "events", "event", "log", "logs", "lookup", "list", "status", "info",
+    "count", "search", "stats", "metadata", "preview", "summary", "report", "id", "ids",
+}
 SECRET_WORDS = {"password", "passcode", "passphrase", "secret", "token", "key", "apikey", "pin", "otp",
                 "ssn", "credential", "credentials", "auth", "cvv"}
 # Fine as the exit word at a menu, but also real answers ("Done" is a Trello list) or a step-level cancel.
@@ -373,13 +383,31 @@ def _write_forms(word: str) -> tuple:
 
 
 def _leads_with_write(tool: dict) -> bool:
-    """True when the tool's name or title starts with a write verb ("send_email", "Create issue")."""
-    leads = set()
+    """True when the tool's name or title starts with a write verb ("send_email", "Create issue").
+
+    Also right after a service prefix ("slack_post_message"), unless the name starts with a read
+    verb ("get_email", "list_commit_history").
+    """
     for text in (tool.get("name", ""), str(tool.get("title") or "")):
         words = _humanize(text).split()
-        if words:
-            leads.add(words[0])
-    return any(_write_forms(word)[1] & leads for word in WRITE_WORDS)
+        if not words:
+            continue
+        # Past forms describe things rather than act ("shared_drives_list", "updated_items").
+        if any(words[0] in _write_forms(word)[0] | {word + "ing", word.rstrip("e") + "ing"}
+               for word in WRITE_WORDS):
+            return True
+        if words[0] in READ_LEADS:
+            continue
+        # After a service prefix of up to three words ("google_calendar_create_event"). A noun-like
+        # verb counts only when what follows isn't a read noun ("github_commit_history" stays a read).
+        for i, word in enumerate(words[1:4], start=1):
+            if word in READ_LEADS:
+                break
+            if word in WRITE_WORDS:
+                following = words[i + 1] if i + 1 < len(words) else ""
+                if word not in NOUN_LIKE_WRITES or following not in READ_TAILS:
+                    return True
+    return False
 
 
 def _looks_like_write(tool: dict) -> bool:
