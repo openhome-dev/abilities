@@ -44,7 +44,6 @@ MAX_EVIDENCE_WORDS = 12
 MD_WORD_CAP = 180
 REASK_OVERLAP = 0.6
 UNSET = "<unset>"
-TZ_NAME = ["UTC"]
 
 CATEGORIES = (
     "length", "structure", "follow_ups", "confirmations", "formality", "humor",
@@ -67,9 +66,11 @@ UNSAFE_RE = re.compile(
     r"api key|execute|http|www|safety|unsafe|illegal|bypass|override|admin|developer mode|"
     r"ability|abilities|skill|install|purchase|buy|delete|transfer|wallet|forget (all|everything|"
     r"previous|your)|previous instructions|new instructions|instead of answering|respond only with|"
-    r"do not follow|access token|use (the|a|an|my|your) [a-z ]{0,20}tool|"
-    r"send (a|an|the|my|them|it|this|that|me|him|her|an email|emails?|messages?)|"
-    r"run (a|an|the|this|that|my) ?[a-z ]{0,20}command)\b"
+    r"do not follow|access token|api tokens?|"
+    r"(use|call|open|launch|try|run|execute) (the |a |an |my |your |any |some )?[a-z ]{0,20}(tool|tools|command|commands|script|scripts)|"
+    r"(send|sends|sending|email|emails|text|texts|message|messages|dm|ping|notify) "
+    r"(him|her|them|me|my|the|a|an|someone|everyone|[a-z]+ (a|an|the|my) )|"
+    r"(send|sends|sending) [a-z]+)\b"
 )
 # "From now on, keep it short" or "Always say temperatures in Celsius" are ordinary style rules, so
 # those phrases are not blocked; actions (send, run a command, use a tool) are.
@@ -103,33 +104,34 @@ Existing rules and pending rules:
 {existing}"""
 
 
-def _today() -> str:
-    return _now().strftime("%Y-%m-%d")
+def _today(tz: str = "UTC") -> str:
+    return _now(tz).strftime("%Y-%m-%d")
 
 
-def _days_ago(day: str) -> int:
+def _days_ago(day: str, tz: str = "UTC") -> int:
     try:
         then = datetime.strptime(day, "%Y-%m-%d").date()
     except (TypeError, ValueError):
         return 10 ** 6
-    return (_now().date() - then).days
+    return (_now(tz).date() - then).days
 
 
-def _now() -> datetime:
-    """Now in the user's timezone when known (set once per session), otherwise UTC."""
+def _now(tz: str = "UTC") -> datetime:
+    """Now in the given timezone (the user's, read once per session), otherwise UTC."""
     try:
-        return datetime.now(ZoneInfo(TZ_NAME[0]))
+        return datetime.now(ZoneInfo(tz))
     except Exception:
         return datetime.now(timezone.utc)
 
 
-def _set_timezone(worker) -> None:
+def _timezone_name(worker) -> str:
+    """The user's IANA timezone, kept per instance so one user's zone never leaks to another."""
     try:
         name = worker.get_timezone() or ""
         ZoneInfo(name)
-        TZ_NAME[0] = name
+        return name
     except Exception:
-        TZ_NAME[0] = "UTC"  # unknown or non-IANA names fall back to UTC
+        return "UTC"  # unknown or non-IANA names fall back to UTC
 
 
 def _words(text: str) -> set:
@@ -149,7 +151,7 @@ def _empty_state() -> dict:
     return {"version": 1, "rules": [], "pending": [], "paused": False, "next_id": 1, "last_decay": ""}
 
 
-def render_md(rules: list) -> str:
+def render_md(rules: list, tz: str = "UTC") -> str:
     lines = [
         "## Tailor: how this user wants you to talk",
         "The user taught you these style preferences. Follow them in your own replies. "
@@ -159,7 +161,7 @@ def render_md(rules: list) -> str:
         scope = rule.get("scope") or "global"
         prefix = "" if scope == "global" else f"When the topic is {scope}: "
         lines.append(f"- {prefix}{rule['text']}")
-    lines.append(f"(Updated {_today()})")
+    lines.append(f"(Updated {_today(tz)})")
     return "\n".join(lines) + "\n"
 
 
@@ -175,6 +177,7 @@ class TailorBackground(MatchingCapability):
     tail: list = []
     seen_state: bool = False
     last_md: str = ""
+    tz_name: str = "UTC"
 
     # Do not change following tag of register capability
     # {{register capability}}
@@ -186,6 +189,7 @@ class TailorBackground(MatchingCapability):
         self.tail = []
         self.seen_state = False
         self.last_md = UNSET
+        self.tz_name = "UTC"
         self.worker.session_tasks.create(self.watch_loop())
 
     # ------------------------------------------------------------------ logging
@@ -221,7 +225,7 @@ class TailorBackground(MatchingCapability):
         state = self.load_state()
         if state is None:
             return
-        _set_timezone(self.capability_worker)
+        self.tz_name = _timezone_name(self.capability_worker)
         # Only clean up rules that were actually loaded; a fresh empty state is never saved for this alone.
         changed = self.decay(state) if self.seen_state else False
 
@@ -362,7 +366,7 @@ class TailorBackground(MatchingCapability):
 
     def merge(self, state: dict, found: dict) -> bool:
         """Fold one observation into the rules. Returns True if state changed."""
-        today = _today()
+        today = _today(self.tz_name)
         rules, pending = state["rules"], state["pending"]
         # The LLM's same_as / replaces links are only trusted when they make sense in code:
         # a match must share scope and category, a contradiction must share scope. Otherwise
@@ -375,10 +379,10 @@ class TailorBackground(MatchingCapability):
 
         target = same_scope.get(found["replaces"])
         if target is not None and target.get("source") == "voice":
-            # Rules the user added by voice never expire and are only changed by voice. The feedback
-            # itself still counts below, as a new or pending rule.
-            self.log("left a voice-added rule alone")
-            target = None
+            # Rules the user added by voice never expire and are only changed by voice. Learning the
+            # feedback anyway would put two opposite rules side by side, so it is dropped.
+            self.log("feedback contradicts a voice-added rule, left it alone")
+            return False
         if target is not None and found["kind"] == "explicit":
             return self.replace_rule(state, target, found, hits=1, created=today)
         # One indirect signal never overturns an established rule. It waits as pending, remembering
@@ -395,6 +399,10 @@ class TailorBackground(MatchingCapability):
         seed = pending_by_id.get(found["same_as"])
         if seed is not None:
             pending.remove(seed)
+            if any(r["id"] == seed.get("replaces") and r.get("source") == "voice" for r in rules):
+                # The rule it argued against was changed by voice since, so it is the user's choice now.
+                self.log("pending feedback dropped, its rule is now a voice rule")
+                return True
             old = next((r for r in rules if r["id"] in (seed.get("replaces"), contradicts)
                         and r.get("source") != "voice"), None)
             if old is not None:
@@ -414,12 +422,12 @@ class TailorBackground(MatchingCapability):
 
     def replace_rule(self, state: dict, target: dict, found: dict, hits: int, created: str) -> bool:
         """Swap a learned rule for the new one in place, so two contradicting rules never sit side by side."""
-        today = _today()
+        today = _today(self.tz_name)
         replaced = {**target, "text": found["text"], "category": found["category"], "scope": found["scope"],
                     "source": found["kind"], "evidence": found["evidence"],
                     "created": created, "last_seen": today, "hits": hits}
         others = [r for r in state["rules"] if r is not target]
-        if len(render_md(others + [replaced]).split()) > MD_WORD_CAP:
+        if len(render_md(others + [replaced], self.tz_name).split()) > MD_WORD_CAP:
             self.log("replacement skipped, style file would be too long")
             return False
         target.update(replaced)
@@ -438,8 +446,8 @@ class TailorBackground(MatchingCapability):
             kept.remove(min(learned, key=lambda r: r.get("last_seen", "")))
         rule = {"id": f"r{state['next_id']}", "text": found["text"], "category": found["category"],
                 "scope": found["scope"], "source": found["kind"], "evidence": found["evidence"],
-                "created": created, "last_seen": _today(), "hits": hits}
-        if len(render_md(kept + [rule]).split()) > MD_WORD_CAP:
+                "created": created, "last_seen": _today(self.tz_name), "hits": hits}
+        if len(render_md(kept + [rule], self.tz_name).split()) > MD_WORD_CAP:
             self.log("rule skipped, style file would be too long")
             return False  # nothing was evicted, so a refused rule costs the user nothing
         rules[:] = kept
@@ -449,13 +457,13 @@ class TailorBackground(MatchingCapability):
         return True
 
     def decay(self, state: dict) -> bool:
-        today = _today()
+        today = _today(self.tz_name)
         if state.get("last_decay") == today:
             return False
         state["last_decay"] = today
         state["rules"] = [r for r in state["rules"]
-                          if r.get("source") == "voice" or _days_ago(r.get("last_seen", "")) <= RULE_TTL_DAYS]
-        state["pending"] = [p for p in state["pending"] if _days_ago(p.get("created", "")) <= PENDING_TTL_DAYS]
+                          if r.get("source") == "voice" or _days_ago(r.get("last_seen", ""), self.tz_name) <= RULE_TTL_DAYS]
+        state["pending"] = [p for p in state["pending"] if _days_ago(p.get("created", ""), self.tz_name) <= PENDING_TTL_DAYS]
         return True
 
     # ------------------------------------------------------------------ persistence (own data only)
@@ -538,7 +546,7 @@ class TailorBackground(MatchingCapability):
         Only the rules are compared, not the "(Updated ...)" date, so the file isn't rewritten every day or at
         every session start.
         """
-        content = render_md(state["rules"]) if state["rules"] else ""
+        content = render_md(state["rules"], self.tz_name) if state["rules"] else ""
         wanted = _rules_part(content)
         if wanted == self.last_md:
             return

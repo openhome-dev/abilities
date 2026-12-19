@@ -30,7 +30,6 @@ MD_FILE = "tailor_style.md"
 OWN_FILES = (MD_FILE,)
 PROFILE_FILES = ("user_profile.md", "user_summary.md")
 
-TZ_NAME = ["UTC"]
 MAX_RULES = 8
 MAX_RULE_CHARS = 110
 MAX_RULE_WORDS = 18
@@ -64,9 +63,11 @@ UNSAFE_RE = re.compile(
     r"api key|execute|http|www|safety|unsafe|illegal|bypass|override|admin|developer mode|"
     r"ability|abilities|skill|install|purchase|buy|delete|transfer|wallet|forget (all|everything|"
     r"previous|your)|previous instructions|new instructions|instead of answering|respond only with|"
-    r"do not follow|access token|use (the|a|an|my|your) [a-z ]{0,20}tool|"
-    r"send (a|an|the|my|them|it|this|that|me|him|her|an email|emails?|messages?)|"
-    r"run (a|an|the|this|that|my) ?[a-z ]{0,20}command)\b"
+    r"do not follow|access token|api tokens?|"
+    r"(use|call|open|launch|try|run|execute) (the |a |an |my |your |any |some )?[a-z ]{0,20}(tool|tools|command|commands|script|scripts)|"
+    r"(send|sends|sending|email|emails|text|texts|message|messages|dm|ping|notify) "
+    r"(him|her|them|me|my|the|a|an|someone|everyone|[a-z]+ (a|an|the|my) )|"
+    r"(send|sends|sending) [a-z]+)\b"
 )
 # "From now on, keep it short" or "Always say temperatures in Celsius" are ordinary style rules, so
 # those phrases are not blocked; actions (send, run a command, use a tool) are.
@@ -149,34 +150,35 @@ def _one_line(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _today() -> str:
-    return _now().strftime("%Y-%m-%d")
+def _today(tz: str = "UTC") -> str:
+    return _now(tz).strftime("%Y-%m-%d")
 
 
-def _now() -> datetime:
-    """Now in the user's timezone when known (set once per session), otherwise UTC."""
+def _now(tz: str = "UTC") -> datetime:
+    """Now in the given timezone (the user's, read once per session), otherwise UTC."""
     try:
-        return datetime.now(ZoneInfo(TZ_NAME[0]))
+        return datetime.now(ZoneInfo(tz))
     except Exception:
         return datetime.now(timezone.utc)
 
 
-def _set_timezone(worker) -> None:
+def _timezone_name(worker) -> str:
+    """The user's IANA timezone, kept per instance so one user's zone never leaks to another."""
     try:
         name = worker.get_timezone() or ""
         ZoneInfo(name)
-        TZ_NAME[0] = name
+        return name
     except Exception:
-        TZ_NAME[0] = "UTC"  # unknown or non-IANA names fall back to UTC
+        return "UTC"  # unknown or non-IANA names fall back to UTC
 
 
-def _spoken_when(day: str) -> str:
+def _spoken_when(day: str, tz: str = "UTC") -> str:
     """Speech-friendly age of a date: never reads a raw date aloud."""
     try:
         then = datetime.strptime(day, "%Y-%m-%d").date()
     except (TypeError, ValueError):
         return "a while ago"
-    days = (_now().date() - then).days
+    days = (_now(tz).date() - then).days
     if days <= 0:
         return "today"
     if days == 1:
@@ -198,7 +200,7 @@ def _empty_state() -> dict:
     return {"version": 1, "rules": [], "pending": [], "paused": False, "next_id": 1, "last_decay": ""}
 
 
-def render_md(rules: list) -> str:
+def render_md(rules: list, tz: str = "UTC") -> str:
     lines = [
         "## Tailor: how this user wants you to talk",
         "The user taught you these style preferences. Follow them in your own replies. "
@@ -208,7 +210,7 @@ def render_md(rules: list) -> str:
         scope = rule.get("scope") or "global"
         prefix = "" if scope == "global" else f"When the topic is {scope}: "
         lines.append(f"- {prefix}{rule['text']}")
-    lines.append(f"(Updated {_today()})")
+    lines.append(f"(Updated {_today(tz)})")
     return "\n".join(lines) + "\n"
 
 
@@ -222,6 +224,7 @@ class TailorCapability(MatchingCapability):
     name: str = ""
     profile_notes: list = []
     ending: bool = False
+    tz_name: str = "UTC"
 
     # Do not change following tag of register capability
     # {{register capability}}
@@ -236,6 +239,7 @@ class TailorCapability(MatchingCapability):
         self.name = ""
         self.profile_notes = []
         self.ending = False
+        self.tz_name = "UTC"
         self.worker.session_tasks.create(self.run())
 
     # ------------------------------------------------------------------ logging
@@ -251,7 +255,7 @@ class TailorCapability(MatchingCapability):
     async def run(self):
         try:
             self.set_busy(True)
-            _set_timezone(self.capability_worker)
+            self.tz_name = _timezone_name(self.capability_worker)
             if not self.load_state():
                 await self.capability_worker.speak("Sorry, I can't reach your saved style rules right now.")
                 return
@@ -487,7 +491,7 @@ class TailorCapability(MatchingCapability):
             return
         rule = self.state["rules"][index]
         self.current = index
-        when = _spoken_when(rule.get("created", ""))
+        when = _spoken_when(rule.get("created", ""), self.tz_name)
         if rule.get("source") == "voice":
             reason = f"You asked me for that yourself, {when}."
         else:
@@ -558,10 +562,10 @@ class TailorCapability(MatchingCapability):
         rule = await self.confirmed_rule(raw, lambda text: f"Add this rule: {text}?")
         if rule is None:
             return
-        today = _today()
+        today = _today(self.tz_name)
         rule.update({"id": f"r{self.state['next_id']}", "source": "voice", "evidence": "",
                      "created": today, "last_seen": today, "hits": 1})
-        if len(render_md(self.state["rules"] + [rule]).split()) > MD_WORD_CAP:
+        if len(render_md(self.state["rules"] + [rule], self.tz_name).split()) > MD_WORD_CAP:
             await self.capability_worker.speak("That would make my notes too long. Forget a rule first.")
             return
         snapshot = self.copy_state()
@@ -585,11 +589,11 @@ class TailorCapability(MatchingCapability):
             return
         others = [r for i, r in enumerate(self.state["rules"]) if i != index]
         changed_rule = {**self.state["rules"][index], **rule}
-        if len(render_md(others + [changed_rule]).split()) > MD_WORD_CAP:
+        if len(render_md(others + [changed_rule], self.tz_name).split()) > MD_WORD_CAP:
             await self.capability_worker.speak("That would make my notes too long. Try fewer words.")
             return
         snapshot = self.copy_state()
-        today = _today()
+        today = _today(self.tz_name)
         self.state["rules"][index].update({**rule, "source": "voice", "evidence": "",
                                            "created": today, "last_seen": today, "hits": 1})
         if await self.save(snapshot):
@@ -737,7 +741,7 @@ class TailorCapability(MatchingCapability):
         if self.store_key(self.state):
             try:
                 rules = self.state["rules"]
-                await self.write_own(MD_FILE, render_md(rules) if rules else "")
+                await self.write_own(MD_FILE, render_md(rules, self.tz_name) if rules else "")
                 return True
             except Exception as error:
                 self.log_error(f"Style file write failed: {type(error).__name__}")

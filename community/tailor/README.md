@@ -33,7 +33,7 @@ Most messages never reach the LLM. At most three a poll do; any left over are lo
 - **Explicit feedback** becomes a rule straight away.
 - **A repeated question** becomes a rule only after it happens twice.
 - **Same rule again:** feedback that matches an existing rule reinforces it.
-- **Opposite rule:** when you clearly ask for the opposite, it replaces a learned rule. A rule you added by voice is only changed by voice. One indirect signal (like asking the same thing again) never overturns an existing rule; if the same signal comes up again, it replaces that rule rather than sitting next to it as a contradiction.
+- **Opposite rule:** when you clearly ask for the opposite, it replaces a learned rule. A rule you added by voice is only changed by voice: feedback against it is not learned, so two opposite rules never sit side by side. One indirect signal (like asking the same thing again) never overturns an existing rule; if the same signal comes up again, it replaces that rule rather than sitting next to it as a contradiction.
 
 Rules are saved in Context Storage and written to `tailor_style.md`. OpenHome injects that file into the main Agent's prompt within about 60 to 90 seconds, so you should hear a change within a couple of minutes.
 
