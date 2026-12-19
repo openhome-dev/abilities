@@ -967,7 +967,7 @@ class MemoryMirrorCapability(MatchingCapability):
             return "bad"
         return repo, path, token
 
-    def fetch_card_sync(self, repo: str, path: str, token: str):
+    async def fetch_card_http(self, repo: str, path: str, token: str):
         """Return (status, text). status is ok, auth, missing, too_big or error."""
         url = GITHUB_CONTENTS_URL.format(repo=repo, path=_encode_path(path))
         headers = {
@@ -976,13 +976,22 @@ class MemoryMirrorCapability(MatchingCapability):
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "openhome-memory-mirror",
         }
-        resp = self.worker.session_tasks.get(url, headers=headers, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
-                                             allow_redirects=False)
-        if resp.status_code in (401, 403):
+        options = {"headers": headers, "timeout": (CONNECT_TIMEOUT, READ_TIMEOUT), "allow_redirects": False}
+        tasks = self.worker.session_tasks
+        if hasattr(tasks, "get_async"):
+            resp = await tasks.get_async(url, **options)
+        else:
+            resp = await asyncio.to_thread(tasks.get, url, **options)  # an older SDK: sync helper, off the loop
+        return self.card_reply(resp)
+
+    @staticmethod
+    def card_reply(resp):
+        status = int(resp.status_code)
+        if status in (401, 403):
             return "auth", ""
-        if resp.status_code == 404:
+        if status == 404:
             return "missing", ""
-        if resp.status_code != 200:
+        if status != 200:
             return "error", ""
         body = resp.content or b""
         if len(body) > MAX_CARD_BYTES:
@@ -1005,7 +1014,7 @@ class MemoryMirrorCapability(MatchingCapability):
         repo, path, token = settings
         await self.capability_worker.speak("Checking your memory card.")
         try:
-            status, text = await asyncio.to_thread(self.fetch_card_sync, repo, path, token)
+            status, text = await self.fetch_card_http(repo, path, token)
         except Exception as error:
             self.log_error(f"Card fetch failed: {type(error).__name__}")
             status, text = "network", ""
