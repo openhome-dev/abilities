@@ -34,7 +34,10 @@ INDEX_KEY = "family_story_keeper_index"
 # Everything now lives in INDEX_KEY: OpenHome allows only 10 Context Storage keys per account, shared by all
 # abilities. Older versions kept one key per storyteller under this prefix; they are read once and removed.
 TELLER_KEY_PREFIX = "family_story_keeper_"
-MAX_STORE_CHARS = 1_200_000  # one stored value; a 1.5 MB value round-trips, 5 MB is refused
+# One stored value, measured as the escaped JSON the SDK sends (a non-Latin letter counts six).
+# Tested live: 2.4M escaped characters round-trip, 3.6M is refused with a 400.
+MAX_STORE_CHARS = 2_000_000
+BACKUP_FILE = "family_story_keeper_backup.json"  # a damaged saved index is copied here before a fresh start
 MD_FILE = "family_story_keeper.md"
 OWN_FILES = (MD_FILE,)
 CONTEXT_FILES = ("user_profile.md", "user_summary.md", "memory_mirror_corrections.md")
@@ -243,6 +246,7 @@ class FamilyStoryKeeperCapability(MatchingCapability):
     known_people: list = None
     ending: bool = False
     index_ok: bool = True
+    damaged: dict = {}
     bad_tellers: set = set()
     known_keys: set = set()
     legacy_keys: set = set()
@@ -267,6 +271,7 @@ class FamilyStoryKeeperCapability(MatchingCapability):
         self.known_people = None
         self.ending = False
         self.index_ok = True
+        self.damaged = {}
         self.bad_tellers = set()
         self.known_keys = set()
         self.legacy_keys = set()
@@ -288,12 +293,15 @@ class FamilyStoryKeeperCapability(MatchingCapability):
     async def run(self):
         try:
             self.load_index()
+            # Read the trigger first, so it is never taken as the answer to the fresh-start question.
+            trigger = await self.capability_worker.wait_for_complete_transcription()
+            if self.damaged and not await self.offer_fresh_start():
+                return
             if not self.index_ok:
                 await self.capability_worker.speak(
                     "I can't reach the saved stories right now, so I won't change anything. Please try again soon.")
                 return
             self.google_token = self.read_google_token()
-            trigger = await self.capability_worker.wait_for_complete_transcription()
             if not await self.handle(trigger or "", first_turn=True):
                 return
             idle = 0
@@ -1200,12 +1208,17 @@ class FamilyStoryKeeperCapability(MatchingCapability):
         headers = {"Authorization": f"Bearer {self.google_token}"}
         headers.update(kwargs.pop("headers", {}))
         try:
-            response = await asyncio.to_thread(requests.request, method, url, headers=headers,
-                                               timeout=timeout, **kwargs)
+            if method == "GET":
+                response = await self.http_get(url, headers=headers, timeout=timeout, **kwargs)
+            else:
+                # The SDK has request helpers for GET only, so uploads and deletes use requests directly.
+                response = await asyncio.to_thread(requests.request, method, url, headers=headers,
+                                                   timeout=timeout, **kwargs)
+            status = int(response.status_code)
         except Exception as error:
             self.log_error(f"Drive {method} failed: {type(error).__name__}")
             return None
-        if not response.ok:
+        if not 200 <= status < 300:
             self.log_error(f"Drive {method} returned {response.status_code}")
             revoked = self.drive_reason(response) in ("insufficientPermissions", "authError")
             if response.status_code == 401 or (response.status_code == 403 and revoked):
@@ -1214,6 +1227,13 @@ class FamilyStoryKeeperCapability(MatchingCapability):
                 self.google_token = ""
             return None
         return response
+
+    async def http_get(self, url: str, **kwargs):
+        """GET through the platform's request helper, as the SDK docs ask."""
+        tasks = self.worker.session_tasks
+        if hasattr(tasks, "get_async"):
+            return await tasks.get_async(url, **kwargs)
+        return await asyncio.to_thread(tasks.get, url, **kwargs)  # an older SDK: the sync helper, off the loop
 
     @staticmethod
     def drive_reason(response) -> str:
@@ -1309,15 +1329,18 @@ class FamilyStoryKeeperCapability(MatchingCapability):
     def save_all(self) -> bool:
         """Save the index and every storyteller's stories as one value in INDEX_KEY.
 
-        Refused after a failed read, so stories that couldn't be read are never saved over.
+        Refused after a failed index read. A storyteller whose old key couldn't be read is left out of
+        "stories", so their old key is read again next time and never saved over or removed.
         """
-        if not self.index_ok or self.bad_tellers:
-            self.log_error("Not saving: some saved stories could not be read this session")
+        if not self.index_ok:
+            self.log_error("Not saving: the saved index could not be read this session")
             return False
         payload = self.copy(self.index)
         payload["version"] = 2
         payload["stories"] = {}
         for teller in self.index["tellers"]:
+            if teller["id"] in self.bad_tellers:
+                continue
             data = self.load_teller(teller["id"])
             payload["stories"][teller["id"]] = {"folder": data["folder"], "stories": data["stories"],
                                                 "next_id": data["next_id"]}
@@ -1350,31 +1373,82 @@ class FamilyStoryKeeperCapability(MatchingCapability):
             line = "Sorry, I couldn't save that."
         return f"{line} {after}".strip()
 
+    async def offer_fresh_start(self) -> bool:
+        """Saved data holds something unusable. Keep a copy, then ask before starting over.
+
+        Returns False when the session should stop. A damaged storyteller key only pauses that
+        storyteller, so a no still lets the rest of the family use the ability.
+        """
+        index_damaged = INDEX_KEY in self.damaged
+        try:
+            if await self.capability_worker.check_if_file_exists(BACKUP_FILE, False):
+                await self.capability_worker.delete_file(BACKUP_FILE, False)
+            await self.capability_worker.write_file(
+                BACKUP_FILE, json.dumps({"saved": _today(), "keys": self.damaged}, ensure_ascii=False), False)
+        except Exception as error:
+            self.log_error(f"Backup of damaged index failed: {type(error).__name__}")
+            await self.capability_worker.speak(
+                "Some saved stories look damaged, and I couldn't keep a copy, so I won't change them.")
+            return not index_damaged
+        what = "Your saved story list looks" if index_damaged else "Some saved stories look"
+        fresh = "start a fresh list" if index_damaged else "clear the damaged part"
+        decision, _ = await self.confirm(
+            f"{what} damaged. I've kept a copy. Shall I {fresh}? Recordings already in your Google Drive stay there.")
+        if decision != "yes":
+            if decision != "exit":
+                await self.capability_worker.speak("Okay, I'll leave it as it is.")
+            return not index_damaged and decision != "exit"
+        if index_damaged:
+            self.index_ok = True
+        for key in self.damaged:
+            teller_id = key[len(TELLER_KEY_PREFIX):] if key.startswith(TELLER_KEY_PREFIX) else ""
+            if teller_id in self.bad_tellers:
+                # Start this storyteller empty; their damaged old key is removed after the save.
+                self.bad_tellers.discard(teller_id)
+                self.legacy_keys.add(teller_id)
+        self.damaged = {}
+        if not self.save_all():
+            await self.capability_worker.speak(self.save_failed_line("Please try again later."))
+            return False
+        self.log("damaged data replaced after backup")
+        return True
+
     def read_key(self, key: str):
-        """(ok, data). ok is False when storage could not be read; a key never saved is ok with data None."""
+        """(status, data). status "ok" (data None for a key never saved), "failed" when storage couldn't
+        be read (try again later), or "corrupt" when the key holds something unusable (data is the raw value).
+        """
         try:
             result = self.capability_worker.get_single_key(key)
-            if result is None:
-                return True, None  # some SDK versions return None for a key that was never saved
-            # A missing key comes back as {"key": "", "value": None}; a failure carries "success": False.
-            if not isinstance(result, dict) or result.get("success") is False or result.get("error"):
-                raise ValueError("unexpected storage reply")
-            data = result.get("value")
-            if isinstance(data, str):
-                data = json.loads(data) if data.strip() else None
-            if data is not None and not isinstance(data, dict):
-                raise ValueError("unexpected stored value")
-            if data is not None:
-                self.known_keys.add(key)
-            return True, data
         except Exception as error:
             self.log_error(f"Context read failed: {type(error).__name__}")
-            return False, None
+            return "failed", None
+        if result is None:
+            return "ok", None  # some SDK versions return None for a key that was never saved
+        # A missing key comes back as {"key": "", "value": None}; a failure carries "success": False.
+        if not isinstance(result, dict) or result.get("success") is False or result.get("error"):
+            self.log_error("Context read failed: unexpected storage reply")
+            return "failed", None
+        raw = result.get("value")
+        data = raw
+        if isinstance(data, str):
+            try:
+                data = json.loads(data) if data.strip() else None
+            except ValueError:
+                data = []  # not JSON: unusable, caught below
+        if data is not None and not isinstance(data, dict):
+            self.log_error("Context value unusable")
+            self.known_keys.add(key)
+            return "corrupt", raw
+        if data is not None:
+            self.known_keys.add(key)
+        return "ok", data
 
     def load_index(self):
-        ok, data = self.read_key(INDEX_KEY)
-        if not ok:
+        status, data = self.read_key(INDEX_KEY)
+        if status != "ok":
             self.index_ok = False
+            if status == "corrupt":
+                self.damaged[INDEX_KEY] = data
             return
         if not data:
             return
@@ -1389,12 +1463,15 @@ class FamilyStoryKeeperCapability(MatchingCapability):
                       "last": data.get("last") if isinstance(data.get("last"), dict) else {}}
         stored = data.get("stories") if isinstance(data.get("stories"), dict) else None
         for teller in self.index["tellers"]:
-            if stored is not None:
+            if stored is not None and teller["id"] in stored:
                 self.tellers[teller["id"]] = self.clean_teller(teller["id"], stored.get(teller["id"]))
                 continue
             # Saved by an older version, one key per storyteller: read it once, and remove it after the next save.
-            ok, old = self.read_key(self.teller_key(teller["id"]))
-            if not ok:
+            status, old = self.read_key(self.teller_key(teller["id"]))
+            if status != "ok":
+                if status == "corrupt":
+                    self.damaged[self.teller_key(teller["id"])] = old
+                old = None
                 self.bad_tellers.add(teller["id"])
             elif old is not None:
                 self.legacy_keys.add(teller["id"])
@@ -1416,7 +1493,7 @@ class FamilyStoryKeeperCapability(MatchingCapability):
         return self.tellers[teller_id]
 
     def render_md(self) -> str:
-        tellers = self.index["tellers"]
+        tellers = [t for t in self.index["tellers"] if t["id"] not in self.bad_tellers]
         if self.index.get("private") or not tellers:
             return ""
         recent = []
@@ -1446,8 +1523,9 @@ class FamilyStoryKeeperCapability(MatchingCapability):
         return "\n".join(lines) + "\n"
 
     async def refresh_md(self):
-        if self.bad_tellers or not self.index_ok:
-            # Some stories couldn't be read, so the note would be wrong. Keep the last good one.
+        readable = [t for t in self.index["tellers"] if t["id"] not in self.bad_tellers]
+        if not self.index_ok or (self.bad_tellers and not readable):
+            # Nothing could be read, so the note would be wrong. Keep the last good one.
             self.log("Highlights note left as it was: some stories couldn't be read")
             return
         try:
