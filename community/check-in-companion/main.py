@@ -40,6 +40,9 @@ MEDS_KEY = "medication_reminder_data"  # medication-reminder; read-only, spoken 
 DOSE_GRACE_MINUTES = 30
 
 FAMILY_KEY = "checkin_family_emails"
+RETRY_AFTER = 90  # same as background.py: seconds before a queued email is retried
+MAX_PENDING = 5
+MAX_DONE = 20  # ids of queued emails already sent or dropped, kept so an old copy never resends one
 SMTP_EMAIL_KEY = "checkin_sender_email"
 SMTP_PASSWORD_KEY = "checkin_sender_password"
 SMTP_HOST = "smtp.gmail.com"
@@ -188,8 +191,8 @@ def clock_text(hhmm: str) -> str:
 def new_day(date: str) -> dict:
     return {
         "date": date, "slots": {}, "moods": [], "flags": [], "notes": [], "withheld": False,
-        "open_thread": "", "last_heard": 0, "digest_sent": False, "urgent_at": 0, "urgent_sig": "",
-        "manual_at": 0, "pending": [], "digest_tries": 0,
+        "open_thread": "", "thread_at": 0, "last_heard": 0, "digest_sent": False, "urgent_at": 0, "urgent_sig": "",
+        "manual_at": 0, "pending": [], "pending_done": [], "digest_tries": 0,
     }
 
 
@@ -258,6 +261,28 @@ def stored_value(result):
     return data
 
 
+def merge_pending(skill_day: dict, daemon_day: dict) -> tuple:
+    """Queued family emails from both copies, and the ids already sent or dropped.
+
+    Each queued email has an id. Ids in pending_done were sent or given up on, so an older copy can
+    never bring one back and email the family twice. Emails queued before ids existed are kept only
+    from the daemon's copy, as before.
+    """
+    done = [i for i in list(skill_day.get("pending_done") or []) + list(daemon_day.get("pending_done") or [])
+            if isinstance(i, str)]
+    done = list(dict.fromkeys(done))[-MAX_DONE:]
+    skill_items = [i for i in skill_day.get("pending") or [] if isinstance(i, dict) and i.get("id")]
+    merged, seen = [], set()
+    for item in list(daemon_day.get("pending") or []) + skill_items:
+        item_id = item.get("id") if isinstance(item, dict) else None
+        if item_id:
+            if item_id in done or item_id in seen:
+                continue
+            seen.add(item_id)
+        merged.append(item)
+    return merged[-MAX_PENDING:], done  # newest kept: an urgent alert just queued must not be cut
+
+
 def merge_today(skill_day: dict, daemon_day: dict) -> dict:
     """One day's record from the skill's copy and the daemon's copy, so neither side's progress is lost.
 
@@ -266,21 +291,28 @@ def merge_today(skill_day: dict, daemon_day: dict) -> dict:
     merged = dict(skill_day)
     merged["digest_sent"] = bool(skill_day.get("digest_sent") or daemon_day.get("digest_sent"))
     merged["digest_tries"] = daemon_day.get("digest_tries", 0)
-    merged["pending"] = list(daemon_day.get("pending") or [])
+    merged["pending"], merged["pending_done"] = merge_pending(skill_day, daemon_day)
     if daemon_day.get("urgent_at", 0) > skill_day.get("urgent_at", 0):
         merged["urgent_at"], merged["urgent_sig"] = daemon_day["urgent_at"], daemon_day.get("urgent_sig", "")
     for key in ("last_heard", "manual_at"):
         merged[key] = max(skill_day.get(key, 0), daemon_day.get(key, 0))
     merged["withheld"] = bool(skill_day.get("withheld") or daemon_day.get("withheld"))
-    merged["open_thread"] = skill_day.get("open_thread") or daemon_day.get("open_thread") or ""
+    # The topic set most recently today wins; yesterday's carried topic has thread_at 0.
+    newer = daemon_day if daemon_day.get("thread_at", 0) > skill_day.get("thread_at", 0) else skill_day
+    merged["open_thread"] = newer.get("open_thread") or skill_day.get("open_thread") or daemon_day.get("open_thread") or ""
+    merged["thread_at"] = max(skill_day.get("thread_at", 0), daemon_day.get("thread_at", 0))
     slots = {k: dict(v) for k, v in skill_day.get("slots", {}).items()}
     for slot, entry in daemon_day.get("slots", {}).items():
         mine = slots.get(slot)
         if mine is None or SLOT_RANK.get(entry.get("status"), 0) > SLOT_RANK.get(mine.get("status"), 0):
             slots[slot] = dict(entry)
     merged["slots"] = slots
-    for key in ("flags", "notes", "moods"):
+    for key in ("flags", "notes"):
         merged[key] = list(skill_day.get(key, [])) + [v for v in daemon_day.get(key, []) if v not in skill_day.get(key, [])]
+    # Moods repeat (two check-ins can both be "3"), so add the values the other copy has more of.
+    skill_moods, daemon_moods = list(skill_day.get("moods", [])), list(daemon_day.get("moods", []))
+    merged["moods"] = skill_moods + [v for v in dict.fromkeys(daemon_moods)
+                                     for _ in range(daemon_moods.count(v) - skill_moods.count(v))]
     return merged
 
 
@@ -523,17 +555,37 @@ class CheckInCompanionCapability(MatchingCapability):
         self.save_state()
         name = self.name or "Your family member"
         flags = [FLAG_TEXT[f] for f in FLAGS if f in today["flags"]] or ["said something that sounded urgent"]
-        sent = await self.email_family(
-            f"Urgent: {name} may need help",
+        subject = f"Urgent: {name} may need help"
+        body = (
             f"{name} {', '.join(flags)} during a check-in just now, around "
             f"{clock_text(self.local_now().strftime('%H:%M'))}.\n\n"
             f"Please call {name} to check they are okay. If you can't reach them and you are worried, "
             "contact someone nearby or the emergency services.\n\n"
-            "This alert comes from the Check-In Companion ability. It is not an emergency service.",
+            "This alert comes from the Check-In Companion ability. It is not an emergency service."
         )
+        sent = await self.email_family(subject, body)
         self.log(f"urgent alert sent={sent}")
         if sent:
             await self.capability_worker.speak("I've let your family know as well.")
+        elif self.queue_email(subject, body):
+            # The daemon retries it, as it does its own alerts. The cooldown set above stops a second alert.
+            await self.capability_worker.speak("I couldn't reach your family just now, so I'll keep trying.")
+
+    def queue_email(self, subject: str, body: str) -> bool:
+        """Hand a failed family email to the daemon's retry queue. False when no family emails are set."""
+        try:
+            if not parse_recipients(self.capability_worker.get_api_keys(FAMILY_KEY)):
+                return False
+        except Exception as error:
+            self.log_error(f"Family emails unreadable: {type(error).__name__}")
+            return False
+        pending = self.today().setdefault("pending", [])
+        item_id = secrets.token_hex(4)
+        pending.append({"id": item_id, "subject": subject[:200], "body": body[:2000], "tries": 0,
+                        "next_at": int(time.time()) + RETRY_AFTER})
+        # The save merges in the daemon's queue, so check the email is still there before promising retries.
+        return self.save_state() and any(isinstance(i, dict) and i.get("id") == item_id
+                                         for i in self.today().get("pending") or [])
 
     # ------------------------------------------------------------------ settings
 
@@ -935,6 +987,7 @@ def roll_day(state: dict, date: str) -> bool:
     state["today"] = new_day(date)
     state["today"]["open_thread"] = carry
     state["today"]["pending"] = pending  # an alert still waiting to send is not dropped at midnight
+    state["today"]["pending_done"] = list(today.get("pending_done") or [])[-MAX_DONE:]
     paused = state["settings"].get("paused_until") or ""
     if paused and date > paused:
         state["settings"]["paused_until"] = ""
@@ -990,3 +1043,4 @@ def apply_reply(today: dict, result: dict) -> None:
     thread = _one_line(str(result.get("open_thread") or "")).strip(" .\"'")
     if thread and len(thread.split()) <= 10:
         today["open_thread"] = thread
+        today["thread_at"] = int(time.time())

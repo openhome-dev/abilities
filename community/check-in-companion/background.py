@@ -87,16 +87,22 @@ FLAG_TEXT = {
 MOOD_WORDS = {1: "low", 2: "a bit low", 3: "okay", 4: "good", 5: "great"}
 
 # Said outright, these get the urgent alert even when the LLM can't be reached to read them.
+# Everyday phrases that only look like a fall or a call for help ("I fell asleep", "help me find my
+# glasses") are left out; everything else that says it is matched.
 STRONG_URGENT_RE = re.compile(
-    r"\b(i('ve| have)? (fallen|fell)( down| over)?|can'?t get up|cannot get up|can'?t breathe|"
-    r"cannot breathe|chest pains?|call an ambulance|heart attack|having a stroke|help me)\b"
+    r"\b(i('ve| have)? (fallen|fell)\b(?! ?(asleep|behind|in love|for|out with|apart|short|through)\b)|"
+    r"can'?t get up|cannot get up|can'?t breathe|cannot breathe|chest pains?|call an ambulance|heart attack|"
+    r"having a stroke|help me\b(?! ?(find|with|get|plan|make|pick|choose|decide|understand|remember|write|cook|"
+    r"look|figure|learn|fix|set|think|work|out|to|organi[sz]e|book|search|play|read|order|buy|pack|clean|sort|"
+    r"word|spell|practi[sc]e|pronounce)\b))|^\s*help\s*[.!]*$"
 )
 RETRY_AFTER = 90  # seconds before a failed family email is tried again; never in the same poll
 MAX_PENDING = 5
+MAX_DONE = 20  # ids of queued emails already sent or dropped, kept so an old copy never resends one
 
 # Cheap pre-filter for the passive scan: only turns that might mention a health worry reach the LLM.
 CONCERN_HINT_RE = re.compile(
-    r"\b(fell|fall(en|ing)?|tripped|slipped|chest|breath(e|ing|less)?|can'?t get up|cannot get up|"
+    r"\b(fell|fall(en|ing)?|tripped|slipped|chest|heart|breath(e|ing|less)?|can'?t get up|cannot get up|"
     r"help me|ambulance|bleeding|faint(ed)?|passed out|dizzy|stroke|numb|pain(ful)?|hurts?|aching|"
     r"confused|lost my way|haven'?t eaten|not eaten|no appetite|can'?t sleep|couldn'?t sleep|lonely|"
     r"on my own|miserable|so tired)\b"
@@ -209,8 +215,8 @@ def default_state() -> dict:
 def new_day(date: str) -> dict:
     return {
         "date": date, "slots": {}, "moods": [], "flags": [], "notes": [], "withheld": False,
-        "open_thread": "", "last_heard": 0, "digest_sent": False, "urgent_at": 0, "urgent_sig": "",
-        "manual_at": 0, "pending": [], "digest_tries": 0,
+        "open_thread": "", "thread_at": 0, "last_heard": 0, "digest_sent": False, "urgent_at": 0, "urgent_sig": "",
+        "manual_at": 0, "pending": [], "pending_done": [], "digest_tries": 0,
     }
 
 
@@ -269,6 +275,42 @@ def stored_value(result):
     return data
 
 
+def maybe_concern(text: str) -> bool:
+    """Cheap pre-filter before the LLM. A strong urgent phrase always passes, even one the hint list lacks."""
+    text = (text or "").lower()
+    return bool(CONCERN_HINT_RE.search(text) or STRONG_URGENT_RE.search(text))
+
+
+def merge_pending(skill_day: dict, daemon_day: dict) -> tuple:
+    """Queued family emails from both copies, and the ids already sent or dropped.
+
+    Each queued email has an id. Ids in pending_done were sent or given up on, so an older copy can
+    never bring one back and email the family twice. Emails queued before ids existed are kept only
+    from the daemon's copy, as before.
+    """
+    done = [i for i in list(skill_day.get("pending_done") or []) + list(daemon_day.get("pending_done") or [])
+            if isinstance(i, str)]
+    done = list(dict.fromkeys(done))[-MAX_DONE:]
+    skill_items = [i for i in skill_day.get("pending") or [] if isinstance(i, dict) and i.get("id")]
+    merged, seen = [], set()
+    for item in list(daemon_day.get("pending") or []) + skill_items:
+        item_id = item.get("id") if isinstance(item, dict) else None
+        if item_id:
+            if item_id in done or item_id in seen:
+                continue
+            seen.add(item_id)
+        merged.append(item)
+    return merged[-MAX_PENDING:], done  # newest kept: an urgent alert just queued must not be cut
+
+
+def mark_done(today: dict, item: dict) -> None:
+    """Remember a sent or dropped email's id, so the other copy's older queue can't bring it back."""
+    if isinstance(item.get("id"), str):
+        done = today.setdefault("pending_done", [])
+        done.append(item["id"])
+        del done[:-MAX_DONE]
+
+
 def merge_today(skill_day: dict, daemon_day: dict) -> dict:
     """One day's record from the skill's copy and the daemon's copy, so neither side's progress is lost.
 
@@ -277,21 +319,28 @@ def merge_today(skill_day: dict, daemon_day: dict) -> dict:
     merged = dict(skill_day)
     merged["digest_sent"] = bool(skill_day.get("digest_sent") or daemon_day.get("digest_sent"))
     merged["digest_tries"] = daemon_day.get("digest_tries", 0)
-    merged["pending"] = list(daemon_day.get("pending") or [])
+    merged["pending"], merged["pending_done"] = merge_pending(skill_day, daemon_day)
     if daemon_day.get("urgent_at", 0) > skill_day.get("urgent_at", 0):
         merged["urgent_at"], merged["urgent_sig"] = daemon_day["urgent_at"], daemon_day.get("urgent_sig", "")
     for key in ("last_heard", "manual_at"):
         merged[key] = max(skill_day.get(key, 0), daemon_day.get(key, 0))
     merged["withheld"] = bool(skill_day.get("withheld") or daemon_day.get("withheld"))
-    merged["open_thread"] = skill_day.get("open_thread") or daemon_day.get("open_thread") or ""
+    # The topic set most recently today wins; yesterday's carried topic has thread_at 0.
+    newer = daemon_day if daemon_day.get("thread_at", 0) > skill_day.get("thread_at", 0) else skill_day
+    merged["open_thread"] = newer.get("open_thread") or skill_day.get("open_thread") or daemon_day.get("open_thread") or ""
+    merged["thread_at"] = max(skill_day.get("thread_at", 0), daemon_day.get("thread_at", 0))
     slots = {k: dict(v) for k, v in skill_day.get("slots", {}).items()}
     for slot, entry in daemon_day.get("slots", {}).items():
         mine = slots.get(slot)
         if mine is None or SLOT_RANK.get(entry.get("status"), 0) > SLOT_RANK.get(mine.get("status"), 0):
             slots[slot] = dict(entry)
     merged["slots"] = slots
-    for key in ("flags", "notes", "moods"):
+    for key in ("flags", "notes"):
         merged[key] = list(skill_day.get(key, [])) + [v for v in daemon_day.get(key, []) if v not in skill_day.get(key, [])]
+    # Moods repeat (two check-ins can both be "3"), so add the values the other copy has more of.
+    skill_moods, daemon_moods = list(skill_day.get("moods", [])), list(daemon_day.get("moods", []))
+    merged["moods"] = skill_moods + [v for v in dict.fromkeys(daemon_moods)
+                                     for _ in range(daemon_moods.count(v) - skill_moods.count(v))]
     return merged
 
 
@@ -380,6 +429,7 @@ class CheckInCompanionBackground(MatchingCapability):
     name: str = ""
     profile_read: bool = False
     tz_name: str = ""
+    loaded: str = ""
 
     # Do not change following tag of register capability
     # {{register capability}}
@@ -393,6 +443,7 @@ class CheckInCompanionBackground(MatchingCapability):
         self.name = ""
         self.profile_read = False
         self.tz_name = ""
+        self.loaded = ""
         self.worker.session_tasks.create(self.watch_loop())
 
     # ------------------------------------------------------------------ logging
@@ -416,8 +467,12 @@ class CheckInCompanionBackground(MatchingCapability):
 
     async def poll(self):
         new_turns = self.new_user_turns(self.read_history())
-        # While the skill is open it owns the state and runs its own check-in conversation.
+        # While the skill is open it owns the state and runs its own check-in conversation. A queued
+        # family email still goes out on time; save_state merges it with whatever the skill saves.
         if self.skill_busy():
+            busy_state = self.load_state()
+            if busy_state is not None and await self.flush_pending_emails(busy_state):
+                self.save_state(busy_state)
             return
         state = self.load_state()
         if state is None:
@@ -653,7 +708,7 @@ class CheckInCompanionBackground(MatchingCapability):
         if not result:
             self.log("check-in answered, no detail")
             # An unreadable answer still means they answered, but an urgent phrase must not slip through.
-            if any(CONCERN_HINT_RE.search(t.lower()) for t in turns):
+            if any(maybe_concern(t) for t in turns):
                 await self.passive_scan(state, turns)
             return
         if len(turns) > 3 and state["settings"]["passive"]:
@@ -670,7 +725,7 @@ class CheckInCompanionBackground(MatchingCapability):
         for text in turns:
             if calls >= MAX_PASSIVE_CALLS:
                 break
-            if not CONCERN_HINT_RE.search(text.lower()):
+            if not maybe_concern(text):
                 continue
             calls += 1
             nonce = secrets.token_hex(4)
@@ -766,7 +821,7 @@ class CheckInCompanionBackground(MatchingCapability):
         sent = await self.email_family(subject, body)
         pending = state["today"].setdefault("pending", [])
         if not sent and not self.no_recipients and len(pending) < MAX_PENDING:
-            pending.append({"subject": subject[:200], "body": body[:2000], "tries": 0,
+            pending.append({"id": secrets.token_hex(4), "subject": subject[:200], "body": body[:2000], "tries": 0,
                             "next_at": int(time.time()) + RETRY_AFTER})
         return sent
 
@@ -785,9 +840,11 @@ class CheckInCompanionBackground(MatchingCapability):
             changed = True
             if await self.email_family(item["subject"], str(item.get("body") or "")):
                 pending.remove(item)
+                mark_done(state["today"], item)
                 self.log("queued alert sent")
             elif item["tries"] >= 3 or self.no_recipients:
                 pending.remove(item)
+                mark_done(state["today"], item)
                 self.log_error("queued alert dropped after 3 tries")
             else:
                 item["next_at"] = int(time.time()) + RETRY_AFTER * item["tries"]
@@ -900,10 +957,12 @@ class CheckInCompanionBackground(MatchingCapability):
         None makes the caller skip this poll, so a storage hiccup never overwrites saved data.
         """
         try:
-            return normalize_state(stored_value(self.capability_worker.get_single_key(STATE_KEY)))
+            state = normalize_state(stored_value(self.capability_worker.get_single_key(STATE_KEY)))
         except Exception as error:
             self.log_error(f"State unreadable, skipping this poll: {type(error).__name__}")
             return None
+        self.loaded = json.dumps(state, sort_keys=True)
+        return state
 
     def skill_busy(self) -> bool:
         try:
@@ -918,23 +977,27 @@ class CheckInCompanionBackground(MatchingCapability):
             return True
 
     def merge_with_skill(self, state: dict) -> dict:
-        """The skill may have opened while this poll was running. Keep what it saved, add what this poll did."""
+        """If anything saved since this poll read the state (the skill, even one already closed again),
+        keep what it saved and add what this poll did."""
+        loaded = self.loaded
         fresh = self.load_state()
-        return state if fresh is None else merge_states(fresh, state)
+        if fresh is None or json.dumps(fresh, sort_keys=True) == loaded:
+            return state
+        return merge_states(fresh, state)
 
     def save_state(self, state: dict) -> bool:
         """Context Storage save: create_key first, then update_key, checking the `success` field.
 
         update_key silently no-ops on a missing key, so create must come first.
         """
-        if self.skill_busy():
-            state = self.merge_with_skill(state)
+        state = self.merge_with_skill(state)
 
         def ok(response):
             return isinstance(response, dict) and bool(response.get("success"))
         for method in (self.capability_worker.create_key, self.capability_worker.update_key):
             try:
                 if ok(method(STATE_KEY, state)):
+                    self.loaded = json.dumps(state, sort_keys=True)
                     return True
             except Exception as error:
                 self.log_error(f"Context save attempt failed: {type(error).__name__}")
@@ -1023,6 +1086,7 @@ def roll_day(state: dict, date: str) -> bool:
     state["today"] = new_day(date)
     state["today"]["open_thread"] = carry
     state["today"]["pending"] = pending  # an alert still waiting to send is not dropped at midnight
+    state["today"]["pending_done"] = list(today.get("pending_done") or [])[-MAX_DONE:]
     paused = state["settings"].get("paused_until") or ""
     if paused and date > paused:
         state["settings"]["paused_until"] = ""
@@ -1049,6 +1113,7 @@ def apply_reply(today: dict, result: dict) -> None:
     thread = _one_line(str(result.get("open_thread") or "")).strip(" .\"'")
     if thread and len(thread.split()) <= 10:
         today["open_thread"] = thread
+        today["thread_at"] = int(time.time())
 
 
 def digest_summary(today: dict, slots: list) -> str:
