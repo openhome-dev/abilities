@@ -66,6 +66,23 @@ FLAG_TEXT = {
     "lonely": "mentioned feeling lonely", "not_sleeping": "mentioned sleeping badly",
 }
 
+# Same patterns as background.py. A check-in answer that might mention a health worry is read straight
+# away, so a fall or a call for help is acted on before the remaining questions. A plain call for help
+# ("I've fallen", "I can't breathe") counts as urgent even when the LLM can't be reached.
+STRONG_URGENT_RE = re.compile(
+    r"\b(i('ve| have)? (fallen|fell)\b(?! ?(asleep|behind|in love|for|out with|apart|short|through)\b)|"
+    r"can'?t get up|cannot get up|can'?t breathe|cannot breathe|chest pains?|call an ambulance|heart attack|"
+    r"having a stroke|help me\b(?! ?(find|with|get|plan|make|pick|choose|decide|understand|remember|write|cook|"
+    r"look|figure|learn|fix|set|think|work|out|to|organi[sz]e|book|search|play|read|order|buy|pack|clean|sort|"
+    r"word|spell|practi[sc]e|pronounce)\b))|^\s*help\s*[.!]*$"
+)
+CONCERN_HINT_RE = re.compile(
+    r"\b(fell|fall(en|ing)?|tripped|slipped|chest|heart|breath(e|ing|less)?|can'?t get up|cannot get up|"
+    r"help me|ambulance|bleeding|faint(ed)?|passed out|dizzy|stroke|numb|pain(ful)?|hurts?|aching|"
+    r"confused|lost my way|haven'?t eaten|not eaten|no appetite|can'?t sleep|couldn'?t sleep|lonely|"
+    r"on my own|miserable|so tired)\b"
+)
+
 # Whole-utterance match only. "I'm good", "nothing" and "no thanks" are real answers to
 # check-in questions here, so unlike other skills they are NOT exit phrases.
 EXIT_PHRASES = {
@@ -486,12 +503,21 @@ class CheckInCompanionCapability(MatchingCapability):
             "Anything you'd like me to pass on to the family?",
         )
         answers = []
+        result = None
+        read_upto = 0  # how many answers `result` covers
         for question in questions:
             answer = await self.ask(question)
             if self.ending:
                 return
-            if answer:
-                answers.append(answer)
+            if not answer:
+                continue
+            answers.append(answer)
+            if maybe_concern(answer):
+                # Read it now: a fall or a call for help must not wait for the remaining questions.
+                result, read_upto = self.read_answers(answers), len(answers)
+                if urgent_reading(result, answers):
+                    self.log("urgent answer, remaining questions skipped")
+                    break
         if not answers:
             # Nobody answered (a mishear or a TV): don't record a check-in or close open ones.
             await self.capability_worker.speak("No problem. Just say check in whenever you like.")
@@ -503,16 +529,13 @@ class CheckInCompanionCapability(MatchingCapability):
             if entry.get("status") in ("asked", "retried"):
                 entry["status"] = "answered"
                 await self.write_own(MD_FILE, "")
-        result = None
-        if answers:
-            nonce = secrets.token_hex(4)
-            result = self.llm_json(self.fence(" | ".join(answers)[:1200], nonce),
-                                   REPLY_SYSTEM.format(nonce=nonce, flags=", ".join(FLAGS)))
+        if read_upto != len(answers):
+            result = self.read_answers(answers)
         if isinstance(result, dict):
             apply_reply(today, result)
         saved = self.save_state()
         self.log(f"manual check-in saved={saved} wellbeing={(result or {}).get('wellbeing')}")
-        if isinstance(result, dict) and result.get("wellbeing") == "urgent":
+        if urgent_reading(result, answers):
             await self.urgent(" | ".join(answers))
             return
         nudge = self.dose_nudge()
@@ -523,6 +546,11 @@ class CheckInCompanionCapability(MatchingCapability):
         else:
             await self.capability_worker.speak(
                 f"Thank you{self.name_suffix()}. I'll let the family know you checked in.{nudge}")
+
+    def read_answers(self, answers: list):
+        nonce = secrets.token_hex(4)
+        return self.llm_json(self.fence(" | ".join(answers)[:1200], nonce),
+                             REPLY_SYSTEM.format(nonce=nonce, flags=", ".join(FLAGS)))
 
     def dose_nudge(self) -> str:
         """Doses medication-reminder hasn't seen taken yet. Spoken to the person only, never emailed."""
@@ -1021,6 +1049,19 @@ def due_untaken_doses(data, now: datetime) -> list:
 def spoken_doses(due: list) -> str:
     """[('metformin', '08:00')] -> 'metformin from 8 in the morning'."""
     return spoken_list([f"{name} from {spoken_time(hhmm)}" for name, hhmm in due])
+
+
+def maybe_concern(text: str) -> bool:
+    """Cheap pre-filter before the LLM. A strong urgent phrase always passes, even one the hint list lacks."""
+    text = (text or "").lower()
+    return bool(CONCERN_HINT_RE.search(text) or STRONG_URGENT_RE.search(text))
+
+
+def urgent_reading(result, answers: list) -> bool:
+    """Urgent by the LLM's reading, or by a plain urgent phrase when the LLM gave nothing usable."""
+    if isinstance(result, dict):
+        return result.get("wellbeing") == "urgent"
+    return any(STRONG_URGENT_RE.search((answer or "").lower()) for answer in answers)
 
 
 def add_flags(today: dict, flags) -> None:
