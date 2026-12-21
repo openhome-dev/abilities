@@ -17,6 +17,7 @@ Avoid "tell me a story". Bedtime Stories already uses it.
 
 ## Setup
 - **Optional: link Google** in Settings → Linked Accounts. Recordings are then saved to your own Google Drive in a folder called `OpenHome Family Stories`, with one subfolder per storyteller. Nothing is uploaded anywhere else.
+- **Google permissions.** Recording needs your linked Google account to let the ability create folders and files in your Google Drive, download them for playback and delete them. It only touches the `OpenHome Family Stories` folder it creates. Without Google linked, no audio is kept and only transcripts are saved. If the link is revoked or lacks Drive access, recording turns off for the rest of the session instead of failing on every answer.
 - Without Google linked, it still works and keeps the transcripts only. No audio is recorded.
 - No API keys. Works in the Live Editor and on any device.
 
@@ -49,7 +50,15 @@ Unless you say "keep the stories private", the skill writes a short `family_stor
 ### Safety and privacy
 - **Consent first.** Every interview starts with a spoken recording notice and needs a "yes".
 - **Your recordings stay in your own Drive.** Context Storage keeps the transcript, a one-line summary and the Drive file ID for each story. Audio is downloaded only when someone asks to hear it.
-- **Deleting is real.** Deleting a person removes their Drive folder and every recording in it.
+- **One storage key.** OpenHome allows 10 Context Storage keys per account, shared by every ability, so all storytellers and stories live in the single `family_story_keeper_index` key. Stories saved by an older version (one key per storyteller) are moved into it on the next save and the old keys are removed. If the account's storage is full, it says so instead of a generic error.
+- **Deleting is real.** Deleting a person removes their Drive folder and every recording in it. It says if any recordings could not be removed from Drive.
+- **A storage hiccup never wipes stories.** If saved stories can't be read for a moment, the ability says so before asking to record, saves nothing over them, and leaves the assistant's highlights note as it was instead of reporting zero stories. If one storyteller's older saved stories can't be read, only that storyteller is paused; everyone else can still record and listen, the highlights note keeps the readable storytellers, and that storyteller's old data is kept and read again next time.
+- **Damaged data gets a way out.** If the saved story list, or one storyteller's older saved stories, holds something unusable (not just a failed read), the ability copies it to `family_story_keeper_backup.json` in your OpenHome user files, then asks before starting fresh. Recordings already in Google Drive are not touched. That file is in the shared user space (the only space that lasts between sessions), so other installed abilities could read it; delete it once you no longer need it.
+- **Requests.** Drive downloads go through the platform's `session_tasks` request helper, as the SDK docs ask. Uploads and deletes use `requests`, because the SDK has no helper for them.
+- **Recordings match the words.** A "tell me a little more" answer keeps both recordings and plays them in order. If one part can't be kept or played, it says so.
+- **Gentle endings.** After two silent questions in a row the interview ends with one goodbye. A family member's queued question is asked at most once per session and is only cleared once the answer is saved.
+- **Names stay separate.** If "grandma" could mean two people, it asks which one instead of starting a new storyteller.
+- **Highlights are opt-out.** When a storyteller is first added the ability tells them that short highlights are shared with the assistant, and how to turn that off.
 - **Stories are treated as data.** Transcripts are fenced off with random markers in every prompt, and highlights that look like instructions are never written to the assistant note.
 - **Logs never contain stories.** They record intents and counts only.
 - **Limits:** 6 storytellers, 50 stories each, 10 queued questions. Transcripts are capped at 1,200 characters, and recordings over about 10 MB are kept as text only.
