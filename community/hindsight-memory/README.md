@@ -31,7 +31,7 @@ Upload it as a **Skill**. `background.py` starts on its own at the beginning of 
 
 To share memory with your other agents, set `hindsight_bank` to the bank they already use. Everything this ability writes is tagged `source:openhome`, so you can always tell where a memory came from.
 
-> **Self-hosted on a home network?** OpenHome runs abilities in the cloud, so a server at a home address (like `192.168.x.x`, or a Tailscale `100.x.x.x` address) can't be reached directly yet. If your server is home-only, the ability says so. Use Hindsight Cloud, or put your server behind a public HTTPS address with auth turned on.
+> **Self-hosted on a home network?** OpenHome runs abilities in the cloud, so a server at a home address (like `192.168.x.x`, or a Tailscale `100.x.x.x` address) can't be reached directly yet. A home or internal address, or a plain `http://` URL, is refused before anything is sent, and the ability tells you so. Use Hindsight Cloud, or put your server behind a public HTTPS address with auth turned on.
 
 ## How It Works
 There are two parts:

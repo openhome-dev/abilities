@@ -105,9 +105,15 @@ def read_settings(capability_worker) -> tuple:
     if not BANK_RE.match(bank):
         return None, "bad_bank"
     host = match.group(2).rsplit("@", 1)[-1]
+    # The API key travels with every request, so only https is allowed.
+    if match.group(1).lower() != "https":
+        return None, "bad_url"
+    # OpenHome runs this in the cloud: a home or internal address is refused before any request is sent.
+    if is_private_host(host):
+        return None, "private_url"
     if url == DEFAULT_URL and not api_key:
         return None, "missing_key"
-    return {"url": url, "key": api_key, "bank": bank, "host": host, "private": is_private_host(host)}, None
+    return {"url": url, "key": api_key, "bank": bank, "host": host, "private": False}, None
 
 
 CGNAT = ipaddress.ip_network("100.64.0.0/10")  # Tailscale and carrier-grade NAT addresses
@@ -118,13 +124,17 @@ def is_private_host(host: str) -> bool:
         name = host[1:].split("]")[0].lower()
     else:
         name = host.split(":")[0].lower()
-    if name == "localhost" or name.endswith((".local", ".lan", ".home", ".internal", ".ts.net")):
+    name = name.rstrip(".")
+    if name == "localhost" or name.endswith((".localhost", ".local", ".lan", ".home", ".internal", ".ts.net")):
         return True
     try:
-        address = ipaddress.ip_address(name)
+        address = ipaddress.ip_address(name.split("%", 1)[0])
     except ValueError:
-        return False
-    return address.is_private or address.is_loopback or address.is_link_local or address in CGNAT
+        # Decimal, hex and short forms (2130706433, 0x7f.1, 127.1) can still resolve to an internal address.
+        return bool(re.fullmatch(r"(0x[0-9a-f]+|\d+)(\.(0x[0-9a-f]+|\d+)){0,3}", name))
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return not address.is_global or address in CGNAT
 
 
 def headers(settings: dict) -> dict:
@@ -139,6 +149,8 @@ def bank_path(settings: dict, suffix: str = "") -> str:
 
 
 def check_response(resp):
+    if 300 <= resp.status_code < 400:
+        raise HindsightError("server", resp.status_code)  # redirects are not followed
     if resp.status_code in (401, 403):
         raise HindsightError("auth", resp.status_code)
     if resp.status_code == 404:
@@ -155,7 +167,8 @@ def send(method: str, url: str, settings: dict, body=None, timeout: float = TIME
     """Blocking request for POST/DELETE (run it with asyncio.to_thread)."""
     try:
         resp = requests.request(method, url, headers=headers(settings),
-                                data=json.dumps(body) if body is not None else None, timeout=timeout)
+                                data=json.dumps(body) if body is not None else None, timeout=timeout,
+                                allow_redirects=False)
     except requests.exceptions.RequestException:
         raise HindsightError("unreachable")
     return check_response(resp)
@@ -164,7 +177,8 @@ def send(method: str, url: str, settings: dict, body=None, timeout: float = TIME
 async def fetch(worker, url: str, settings: dict, timeout: float = TIMEOUT_FAST):
     """GET through the SDK helper."""
     try:
-        resp = await worker.session_tasks.get_async(url, headers=headers(settings), timeout=timeout)
+        resp = await worker.session_tasks.get_async(url, headers=headers(settings), timeout=timeout,
+                                                    allow_redirects=False)
     except Exception:
         raise HindsightError("unreachable")
     return check_response(resp)
@@ -458,6 +472,8 @@ class HindsightMemoryCapability(MatchingCapability):
                             "You can get one at hindsight dot A I."),
             "bad_url": "The Hindsight URL in your settings doesn't look right. It should start with https.",
             "bad_bank": "The Hindsight bank name in your settings has characters I can't use.",
+            "private_url": ("Your Hindsight server is on a home network address, which OpenHome can't reach from "
+                            "the cloud. Use Hindsight Cloud, or a public https address."),
             "auth": "Hindsight didn't accept your API key. Please check it in Settings, under API Keys.",
             "not_found": "I couldn't find that Hindsight memory bank.",
             "unreachable": ("I can't reach your Hindsight server. It's on a home network address, which "
