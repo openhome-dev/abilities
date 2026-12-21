@@ -92,9 +92,10 @@ MOOD_WORDS = {1: "low", 2: "a bit low", 3: "okay", 4: "good", 5: "great"}
 STRONG_URGENT_RE = re.compile(
     r"\b(i('ve| have)? (fallen|fell)\b(?! ?(asleep|behind|in love|for|out with|apart|short|through)\b)|"
     r"can'?t get up|cannot get up|can'?t breathe|cannot breathe|chest pains?|call an ambulance|heart attack|"
-    r"having a stroke|help me\b(?! ?(find|with|get|plan|make|pick|choose|decide|understand|remember|write|cook|"
-    r"look|figure|learn|fix|set|think|work|out|to|organi[sz]e|book|search|play|read|order|buy|pack|clean|sort|"
-    r"word|spell|practi[sc]e|pronounce)\b))|^\s*help\s*[.!]*$"
+    r"having a stroke)|"
+    # A call for help counts only when it is the whole reply ("help", "help me", "please help me now"),
+    # so requests like "help me turn on the lights" never email the family.
+    r"^\W*(please\W+)?((some|any)(one|body)\W+)?help(\W+help)*(\W+me)?(\W+(please|now))?\W*$"
 )
 RETRY_AFTER = 90  # seconds before a failed family email is tried again; never in the same poll
 MAX_PENDING = 5
