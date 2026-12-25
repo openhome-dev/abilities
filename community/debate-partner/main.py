@@ -14,7 +14,7 @@ from src.main import AgentWorker
 # ── Voice IDs ────────────────────────────────────────────────────────────────
 # Opponent uses a distinct British deep voice so the user can clearly
 # distinguish the opponent from the moderator (default agent voice).
-OPPONENT_VOICE_ID = "onwK4e9ZLuTAKqWW03F9"   # British Male, Deep (Daniel)
+OPPONENT_VOICE_ID = "fnYMz3F5gMEDGMWcH1ex"   # British Male, Deep (Finley)
 
 # ── Constants ────────────────────────────────────────────────────────────────
 STATS_FILE = "debate_stats.json"

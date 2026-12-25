@@ -128,7 +128,7 @@ SCENARIOS = {
         "label": "the crush",
         "keywords": ["crush", "rizz", "flirt", "talking stage", "date"],
         "character": "Zara",  # may be swapped to Haris in pre-setup
-        "voice_id": "EXAVITQu4vr4xnSDxMaL",
+        "voice_id": "OZ0L6eISlOejga3XjDFt",
         "character_opens": False,
         "intensities": {
             "sweet": "You are warm, giggly, and easy to talk to. You give the user openings and get shy when complimented.",
@@ -158,7 +158,7 @@ SCENARIOS = {
         "label": "the job interview",
         "keywords": ["interview", "job", "hr", "internship", "hire"],
         "character": "Ms. Farah",
-        "voice_id": "Xb7hH8MSUJpSbSDYk0k2",
+        "voice_id": "BFd5oBc2DDna33pSi4Gf",
         "character_opens": True,
         "intensities": {
             "friendly": "You are encouraging today. You nudge candidates toward better answers with gentle follow-ups and give them room to recover.",
@@ -447,8 +447,8 @@ class AwkwardCapability(MatchingCapability):
         answer = await self.capability_worker.run_io_loop("Should your crush be a girl or a guy?")
         low = (answer or "").lower()
         if any(w in low for w in ["guy", "boy", "male", "man"]):
-            return "Haris", "iP95p4xoKVk53GoZ742B"
-        return "Zara", "EXAVITQu4vr4xnSDxMaL"
+            return "Haris", "AaOhDHYJ1XLZk74lXhdE"
+        return "Zara", "OZ0L6eISlOejga3XjDFt"
 
     async def next_intensity(self, cfg, current):
         levels = list(cfg["intensities"].keys())

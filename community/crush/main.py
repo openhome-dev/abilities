@@ -41,7 +41,7 @@ from src.agent.capability_worker import CapabilityWorker
 # =============================================================================
 USE_UPLIFT_MAHEEN = True
 MAHEEN_UPLIFT_VOICE = "dha-teen-girl"  # Uplift voiceId: "Burger-Urdu teen girl, dramatic"
-MAHEEN_SAFE_VOICE = "EXAVITQu4vr4xnSDxMaL"  # unchanged ElevenLabs fallback
+MAHEEN_SAFE_VOICE = "OZ0L6eISlOejga3XjDFt"  # ElevenLabs fallback (Talia)
 
 EXIT_WORDS = ["end scene", "stop", "i'm done", "im done", "quit", "exit", "bas", "enough", "cut", "that's enough"]
 
