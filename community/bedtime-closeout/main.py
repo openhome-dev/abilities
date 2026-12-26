@@ -468,7 +468,9 @@ def compare(previous, current, confirmed=None):
         return failure
     old = {r["id"]: r for r in (previous or [])}
     known = ({r["id"]: r for r in old.values() if not r["uncertain"]} if confirmed is None else confirmed)
-    was = lambda r: old.get(r["id"])
+    def was(r):
+        return old.get(r["id"])
+
     facts = [r for r in current if not r["uncertain"]]
     changes = [r for r in facts if r["id"] not in known or
                (r["state"], r["condition"]) != (known[r["id"]]["state"], known[r["id"]]["condition"])]
@@ -1217,8 +1219,8 @@ def _bc_checked_observations(values, keys):
             raise ValueError("Unexpected observation")
         attrs = row["attributes"]
         if (not isinstance(attrs, dict) or set(attrs) != {"device_class"} or
-                (attrs["device_class"] is not None and
-                 (not isinstance(attrs["device_class"], str) or len(attrs["device_class"]) > 30))):
+                (attrs["device_class"] is not None
+                 and (not isinstance(attrs["device_class"], str) or len(attrs["device_class"]) > 30))):
             raise ValueError("Unexpected device class")
         for field in ("last_reported", "last_updated"):
             if row[field] is not None and (not isinstance(row[field], str) or len(row[field]) > 40):
@@ -1347,8 +1349,10 @@ class HomeSecurityCheck(MatchingCapability):
                 # In native mode the HA selection is authoritative, not a stale duplicated editor list.
                 get_config = sdk.get_api_keys
                 if native:
-                    def get_config(name):
+                    def get_native_config(name):
                         return None if name == "HomeSecurityDevices" else sdk.get_api_keys(name)
+
+                    get_config = get_native_config
                 cfg = config_from_keys(get_config, need_connection=False, demo_requested=demo_requested)
                 native_pair = bridge_settings(sdk.get_api_keys) if native else None
             except (ValueError, TypeError):
