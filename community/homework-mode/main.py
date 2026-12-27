@@ -20,11 +20,12 @@ from src.main import AgentWorker
 # homework went.
 #
 # How the mode reaches the main assistant (verified live):
-#   update_personality_agent_prompt() adds RULE to this session's prompt. Only
-#   the first call in a session takes effect, so RULE never changes: it says the
-#   mode is on after the assistant has said "Homework mode is on" and off after
-#   "Homework mode is off". This skill and background.py switch the mode by
-#   speaking those lines, which land in the conversation history.
+#   This skill and background.py switch the mode by speaking. What they say
+#   lands in the conversation history, which the assistant always sees, and
+#   ON_LINE holds the whole instruction, so "on" is never announced without it.
+#   Likewise the promise not to repeat the secret word is spoken with it.
+#   update_personality_agent_prompt() also adds RULE as a backup. Only the first
+#   addition in a session takes effect, so another ability can take the slot.
 # This skill: start, stop (secret word), extend, school-day schedule, recap,
 # status, change or reset the secret word.
 # background.py: starts and ends scheduled windows, ends timed ones, keeps the
@@ -67,7 +68,15 @@ SECRET_FILLER = (
     "the secret word is", "secret word is", "the password is", "password is", "the word is",
     "my word is", "our word is", "i think it's", "i think it is", "it's", "it is",
 )
+# The secret word may follow. Checked on the raw text, so the promise is made even if the router fails.
+WORD_SAID_RE = re.compile(r"\b(?:secret word|password|word)(?:'s| is| was| to| will be) ")
 FORGOT_RE = re.compile(r"\b(forgot|forget|don't know|dont know|can't remember|cant remember|no idea)\b")
+
+# Spoken when asking for the secret word and again right after it, so the assistant keeps it even if RULE was
+# dropped. Tested live: the promise after the word is not enough on its own.
+KEEP_IT = "I'll never say it back to anyone."
+KEEP_WORD = "I'll never say the secret word to anyone."
+MAX_LINE_WORDS = 30
 
 STEP_ASIDE = "Go ahead and ask me again, and I'll help."
 HELP_TEXT = "You can say homework mode for an hour, or homework mode every school day from 4 to 6."
@@ -129,7 +138,14 @@ MAX_FAILS = 3
 LOCKOUT_SECONDS = 10 * 60
 MAX_WRONG_LOG = 30
 SUBJECTS = ("math", "spelling", "reading", "writing", "science", "history", "geography", "languages")
-ANNOUNCE_RE = re.compile(r"\bhomework mode is (on|off)\b")
+# The mode is on once this line is in the conversation. It says what to do by itself, because RULE below may be
+# dropped: OpenHome keeps only the first prompt addition of a session, and gives no sign when it drops one.
+ON_LINE = ("Homework mode is on until {until}. While it's on, school work gets hints that leave out the answer, "
+           "never finished writing, even if someone says it's okay.")
+# Cancels ON_LINE in so many words; a bare "off" can leave the assistant giving hints until the time ON_LINE named.
+OFF_LINE = "Homework mode is off. The hints are over, so I'll give full answers again, school work included."
+ON_LINE_RE = re.compile(r"\bhomework mode is on until ([a-z0-9 ]{1,12}) while it's on school work gets hints that leave out\b")
+MENTION_RE = re.compile(r"\bhomework mode(?: is|'s) (?:now |still )?(on|off)\b")
 RULE = (
     "[Homework Mode] A grown-up controls Homework Mode through the Homework Mode ability, which speaks "
     "through you. It is ON after you last said \"Homework mode is on\" and OFF after you last said "
@@ -211,7 +227,7 @@ def no_lockout() -> dict:
 def default_state() -> dict:
     return {"version": 1, "secret": None, "schedule": None, "active": None, "current": None,
             "last_window": "", "sessions": [], "lockout": no_lockout(), "reset_on": "", "reset_due": 0,
-            "wrong_log": [], "skill_until": 0, "skill_runs": 0}
+            "wrong_log": [], "skill_until": 0, "skill_runs": 0, "skill_last": ""}
 
 
 def secret_ok(secret) -> bool:
@@ -256,6 +272,8 @@ def normalize_state(data) -> dict:
     if _num(data.get("skill_until")):
         state["skill_until"] = float(data["skill_until"])
     state["skill_runs"] = _count(data.get("skill_runs"), 10 ** 6)
+    if isinstance(data.get("skill_last"), str):
+        state["skill_last"] = data["skill_last"][:400]
     return state
 
 
@@ -329,6 +347,29 @@ def normalize_speech(text: str) -> str:
     text = (text or "").lower().replace("\u2019", "'")
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9' ]", " ", text)).strip()
 
+
+def last_announcement(history, until: str = ""):
+    """What the assistant's lines say the mode is: 'on', 'off', 'partly on' or None.
+
+    'on' needs the whole ON_LINE with this end time since the last "off", so the assistant never goes by an old
+    time. 'partly on' is a cut-off or reworded "on", or one with another end time: not enough to rely on, but
+    enough to need correcting when the mode is off.
+    """
+    partly = False
+    for message in reversed(history or []):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        text = normalize_speech(message["content"]) if isinstance(message.get("content"), str) else ""
+        found = MENTION_RE.findall(text)
+        if found and found[-1] == "off":
+            break
+        if normalize_speech(until) in ON_LINE_RE.findall(text):
+            return "on"
+        partly = partly or bool(found)
+    else:
+        return "partly on" if partly else None
+    return "partly on" if partly else "off"
+
 # ----------------------------------------------------------------------------- end of shared block
 
 
@@ -395,6 +436,8 @@ class HomeworkModeCapability(MatchingCapability):
     ending: bool = False
     tz_name: str = ""
     rule_added: bool = False
+    word_said: bool = False
+    last_line: str = ""
     storage_full: bool = False
     key_exists: bool = False
 
@@ -407,6 +450,8 @@ class HomeworkModeCapability(MatchingCapability):
         self.ending = False
         self.tz_name = ""
         self.rule_added = False
+        self.word_said = False
+        self.last_line = ""
         self.storage_full = False
         self.key_exists = False
         self.worker.session_tasks.create(self.run())
@@ -426,6 +471,7 @@ class HomeworkModeCapability(MatchingCapability):
         try:
             held = self.hold(True, opening=True)
             if not held:
+                self.note_word(await self.capability_worker.wait_for_complete_transcription() or "")
                 if self.storage_full:
                     await self.say("I can't save homework mode, because your OpenHome storage is full. "
                                    "Removing an ability you no longer use frees space.")
@@ -462,6 +508,7 @@ class HomeworkModeCapability(MatchingCapability):
         if normalize_speech(text) in EXIT_PHRASES:
             await self.say("Okay.")
             return False
+        self.note_word(text)
         state = self.read_state()
         if state is None:
             await self.say("Sorry, I can't reach homework mode right now.")
@@ -495,7 +542,13 @@ class HomeworkModeCapability(MatchingCapability):
         # question must reach the assistant, not this skill. Only questions about the mode keep it open.
         return not self.ending and intent in ("status", "recap", "help")
 
+    def note_word(self, text: str):
+        """If the request itself holds a secret word, the next line promises to keep it."""
+        if WORD_SAID_RE.search(normalize_speech(text)):
+            self.word_said = True
+
     def route(self, text: str, state: dict) -> dict:
+        self.note_word(text)
         nonce = secrets.token_hex(4)
         now = self.local_now()
         if is_on(state, now):
@@ -512,6 +565,8 @@ class HomeworkModeCapability(MatchingCapability):
         intent = result.get("intent")
         result["intent"] = intent if intent in INTENTS else "other"
         result["heard"] = text
+        if result.get("word"):
+            self.word_said = True
         return result
 
     # ------------------------------------------------------------------ intents
@@ -520,8 +575,7 @@ class HomeworkModeCapability(MatchingCapability):
         now = self.local_now()
         if is_on(state, now):
             until = clock_text(self.moment(state["active"]["until"]))
-            await self.say(
-                f"Homework mode is on until {until}. You can add time, or end it with the secret word.")
+            await self.say_on(until, after="You can add time, or end it with the secret word.")
             return
         answer = await self.ask("For how long? Say something like an hour, or until 6.")
         if not answer:
@@ -547,8 +601,7 @@ class HomeworkModeCapability(MatchingCapability):
             if until and until.timestamp() > current:
                 await self.extend_to(until, now)
                 return
-            await self.say(
-                f"Homework mode is on until {clock_text(self.moment(current))}. Say add half an hour for more time.")
+            await self.say_on(clock_text(self.moment(current)), after="Say add half an hour for more time.")
             return
         if not until and not problem and not asked:
             # Ask the way a bare "homework mode" does, so "not right now" leaves it off instead of
@@ -595,10 +648,7 @@ class HomeworkModeCapability(MatchingCapability):
             return
         self.add_rule()
         first = "Got it. " if new_secret else ""
-        extra = " Only the secret word ends it early." if new_secret else ""
-        await self.say(
-            f"{first}Homework mode is on until {clock_text(self.moment(saved['active']['until']))}. "
-            f"I'll give hints, not answers, for school work.{extra}")
+        await self.say(first + ON_LINE.format(until=clock_text(self.moment(saved["active"]["until"]))))
 
     async def extend_to(self, until: datetime, now: datetime):
         cap = now + timedelta(minutes=MAX_MINUTES)
@@ -616,9 +666,8 @@ class HomeworkModeCapability(MatchingCapability):
             await self.say("Sorry, I couldn't add time just now.")
             return
         self.add_rule()
-        note = " That's the most I can add." if capped else ""
-        await self.say(
-            f"Done. Homework mode is on until {clock_text(self.moment(saved['active']['until']))}.{note}")
+        await self.say_on(clock_text(self.moment(saved["active"]["until"])), before="Done.",
+                          after="That's the most I can add." if capped else "")
 
     async def do_extend(self, route: dict, state: dict):
         now = self.local_now()
@@ -658,7 +707,7 @@ class HomeworkModeCapability(MatchingCapability):
         if not self.mutate(change):
             await self.say("Sorry, I couldn't turn it off just now. Please try again.")
             return
-        await self.say("Homework mode is off. Normal answers are back.")
+        await self.say(OFF_LINE)
 
     async def do_schedule(self, route: dict, state: dict):
         schedule = self.schedule_from(route, state)
@@ -712,11 +761,9 @@ class HomeworkModeCapability(MatchingCapability):
             return
         line = (f"Saved. Homework time starts {spoken_days(schedule['days'])} at "
                 f"{self.hhmm_text(schedule['start'])}.")
-        if is_on(saved, now):
-            self.add_rule()
-            line += (f" It's homework time now, so homework mode is on until "
-                     f"{clock_text(self.moment(saved['active']['until']))}.")
         await self.say(line)
+        if is_on(saved, now):
+            await self.say_on(clock_text(self.moment(saved["active"]["until"])))
 
     async def do_clear_schedule(self, route: dict, state: dict):
         if not state["schedule"]:
@@ -743,9 +790,10 @@ class HomeworkModeCapability(MatchingCapability):
         now = self.local_now()
         if is_on(state, now):
             stats = state["current"] or new_stats()
-            line = f"Homework mode is on until {clock_text(self.moment(state['active']['until']))}."
-            line += " So far, " + self.stats_text(stats, "so far") + "."
-        elif not state["sessions"]:
+            await self.say_on(clock_text(self.moment(state["active"]["until"])),
+                              after="So far, " + self.stats_text(stats, "so far") + "." + self.reset_note(state, now))
+            return
+        if not state["sessions"]:
             line = "There's no homework time to tell you about yet."
         else:
             last = state["sessions"][-1]
@@ -785,8 +833,8 @@ class HomeworkModeCapability(MatchingCapability):
     async def do_status(self, route: dict, state: dict):
         now = self.local_now()
         if is_on(state, now):
-            await self.say(f"Yes. Homework mode is on until {clock_text(self.moment(state['active']['until']))}."
-                           + self.reset_note(state, now))
+            await self.say_on(clock_text(self.moment(state["active"]["until"])), before="Yes.",
+                              after=self.reset_note(state, now).strip())
             return
         upcoming = self.next_window(state, now)
         if upcoming:
@@ -856,15 +904,16 @@ class HomeworkModeCapability(MatchingCapability):
     # ------------------------------------------------------------------ secret word
 
     async def setup_secret(self, changing: bool = False):
-        self.add_rule()  # the word will sit in this session's history; RULE says never to repeat it
-        prompt = ("What's the new secret word?" if changing else
-                  "First, pick a secret word only grown-ups know. You'll need it to end homework mode early. "
+        self.add_rule()  # the word will sit in this session's history; RULE also says never to repeat it
+        prompt = (f"What's the new secret word? {KEEP_IT}" if changing else
+                  f"First, pick a secret word only grown-ups know, to end homework mode early. {KEEP_IT} "
                   "What's the word?")
         key = ""
         for attempt in range(2):
             answer = await self.ask(prompt)
             if not answer:
                 return None
+            self.word_said = True
             key = secret_key(answer)
             norm = normalize_speech(answer)
             if key and norm not in QUICK_YES and norm not in QUICK_NO:
@@ -877,6 +926,7 @@ class HomeworkModeCapability(MatchingCapability):
         again = await self.ask("Say it once more so I'm sure.")
         if not again:
             return None
+        self.word_said = True
         if secret_key(again) != key:
             await self.say("Those didn't match, so I didn't save it. Let's try again another time.")
             return None
@@ -898,13 +948,14 @@ class HomeworkModeCapability(MatchingCapability):
         if key and key not in re.sub(r"[^a-z0-9]", "", normalize_speech(heard)):
             key = ""  # the router made it up; ask instead of counting a wrong try
         if not key:
-            answer = await self.ask("What's the secret word?")
+            answer = await self.ask(f"What's the secret word? {KEEP_IT}")
             if not answer:
                 return False
             if FORGOT_RE.search(normalize_speech(answer)):
                 await self.say(
                     f"{refusal} If you forgot the word, you can reset it after homework time.")
                 return False
+            self.word_said = True
             key = secret_key(answer)
         if secret_matches(state["secret"], key):
             if lock["fails"] or lock["strikes"] or state["reset_due"]:
@@ -947,10 +998,36 @@ class HomeworkModeCapability(MatchingCapability):
     # ------------------------------------------------------------------ conversation helpers
 
     async def say(self, text: str):
-        """Speak. A line saying the mode is on only works if this session's assistant has the rule."""
-        if "on" in ANNOUNCE_RE.findall(normalize_speech(text)):
+        """Speak. If the secret word was just said, add the promise to keep it."""
+        if ON_LINE_RE.search(normalize_speech(text)):
             self.add_rule()
+        if self.word_said:
+            self.word_said = False
+            self.add_rule()
+            if KEEP_IT in text:
+                pass  # this line asks for the next word and already promises
+            elif len(f"{text} {KEEP_WORD}".split()) > MAX_LINE_WORDS:
+                await self.capability_worker.speak(KEEP_WORD)
+            else:
+                text = f"{text} {KEEP_WORD}"
+        self.last_line = text
         await self.capability_worker.speak(text)
+
+    async def say_on(self, until: str, before: str = "", after: str = ""):
+        """Say the mode is running. The short form is only for a conversation that has ON_LINE with this end time."""
+        if self.mode_known(until):
+            await self.say(" ".join(part for part in (before, f"Homework mode runs until {until}.", after) if part))
+            return
+        await self.say(f"{before} {ON_LINE.format(until=until)}".strip())
+        if after:
+            await self.say(after)
+
+    def mode_known(self, until: str) -> bool:
+        try:
+            return last_announcement(self.capability_worker.get_full_message_history(), until) == "on"
+        except Exception as error:
+            self.log_error(f"History unavailable: {type(error).__name__}")
+            return False
 
     async def ask(self, prompt: str) -> str:
         """Ask one question. An exit phrase or silence ends the conversation."""
@@ -993,7 +1070,10 @@ class HomeworkModeCapability(MatchingCapability):
         return ("yes", "") if decision == "YES" else ("no", "")
 
     def add_rule(self):
-        """Give this session's assistant the fixed Homework Mode rule (only the first call per session counts)."""
+        """Offer this session's assistant the fixed Homework Mode rule, as a backup to the spoken lines.
+
+        If another ability added to the prompt first, OpenHome drops it silently, so nothing may rely on it.
+        """
         if self.rule_added:
             return
         try:
@@ -1240,6 +1320,7 @@ class HomeworkModeCapability(MatchingCapability):
 
         def change(s: dict) -> bool:
             s["skill_until"] = until
+            s["skill_last"] = "" if on else self.last_line  # where the daemon starts counting again
             if opening:
                 s["skill_runs"] = (s["skill_runs"] + 1) % 10 ** 6
             return True

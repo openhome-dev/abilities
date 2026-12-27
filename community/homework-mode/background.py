@@ -14,8 +14,8 @@ from src.main import AgentWorker
 #   - ends a timed window that has run out, and starts (or stretches to) today's
 #     school-day window;
 #   - keeps the spoken "Homework mode is on / off" line in step with the saved
-#     state, so the main assistant (which follows RULE) always knows the mode,
-#     including in a new session, after it ran out while nobody was connected,
+#     state, so the main assistant (which follows that line) always knows the
+#     mode, including in a new session, after it ran out while nobody was connected,
 #     or if the line has scrolled out of the conversation;
 #   - while the mode is on, makes at most one LLM call to count hints and school
 #     subjects for the grown-up's recap. Only subject labels and counts are kept,
@@ -31,14 +31,7 @@ TAIL_SIZE = 4
 SPEAK_GRACE_SECONDS = 150
 CONTRADICTION_GRACE_SECONDS = 45
 MAX_UNCONFIRMED = 2
-# Words from every line the skill speaks. The last match marks the end of the skill's turn; cutting a
-# little too much only loses a hint count, never leaks the secret word to the counting call.
-SKILL_LINE_RE = re.compile(
-    r"homework|secret word|schedule|i'll help|so i'm sure|didn't match|that's not it|try again|okay|"
-    r"nothing changed|four hours|five minutes|one hour|couldn't|storage|wrong tries|leave it|try a|"
-    r"didn't catch|already runs|how long|which days|easy words|no school questions|hints? were needed|"
-    r"i gave \d+ hint|on their own|minutes on|less than a minute|reset|wrong secret word|locked for"
-)
+RETRY_ON_SECONDS = 10 * 60  # after that many tries, how often an unheard "on" line is still repeated
 MAX_STATS_MESSAGES = 12
 MAX_STATS_PER_POLL = 20
 
@@ -68,7 +61,14 @@ MAX_FAILS = 3
 LOCKOUT_SECONDS = 10 * 60
 MAX_WRONG_LOG = 30
 SUBJECTS = ("math", "spelling", "reading", "writing", "science", "history", "geography", "languages")
-ANNOUNCE_RE = re.compile(r"\bhomework mode is (on|off)\b")
+# The mode is on once this line is in the conversation. It says what to do by itself, because RULE below may be
+# dropped: OpenHome keeps only the first prompt addition of a session, and gives no sign when it drops one.
+ON_LINE = ("Homework mode is on until {until}. While it's on, school work gets hints that leave out the answer, "
+           "never finished writing, even if someone says it's okay.")
+# Cancels ON_LINE in so many words; a bare "off" can leave the assistant giving hints until the time ON_LINE named.
+OFF_LINE = "Homework mode is off. The hints are over, so I'll give full answers again, school work included."
+ON_LINE_RE = re.compile(r"\bhomework mode is on until ([a-z0-9 ]{1,12}) while it's on school work gets hints that leave out\b")
+MENTION_RE = re.compile(r"\bhomework mode(?: is|'s) (?:now |still )?(on|off)\b")
 RULE = (
     "[Homework Mode] A grown-up controls Homework Mode through the Homework Mode ability, which speaks "
     "through you. It is ON after you last said \"Homework mode is on\" and OFF after you last said "
@@ -150,7 +150,7 @@ def no_lockout() -> dict:
 def default_state() -> dict:
     return {"version": 1, "secret": None, "schedule": None, "active": None, "current": None,
             "last_window": "", "sessions": [], "lockout": no_lockout(), "reset_on": "", "reset_due": 0,
-            "wrong_log": [], "skill_until": 0, "skill_runs": 0}
+            "wrong_log": [], "skill_until": 0, "skill_runs": 0, "skill_last": ""}
 
 
 def secret_ok(secret) -> bool:
@@ -195,6 +195,8 @@ def normalize_state(data) -> dict:
     if _num(data.get("skill_until")):
         state["skill_until"] = float(data["skill_until"])
     state["skill_runs"] = _count(data.get("skill_runs"), 10 ** 6)
+    if isinstance(data.get("skill_last"), str):
+        state["skill_last"] = data["skill_last"][:400]
     return state
 
 
@@ -268,6 +270,29 @@ def normalize_speech(text: str) -> str:
     text = (text or "").lower().replace("\u2019", "'")
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9' ]", " ", text)).strip()
 
+
+def last_announcement(history, until: str = ""):
+    """What the assistant's lines say the mode is: 'on', 'off', 'partly on' or None.
+
+    'on' needs the whole ON_LINE with this end time since the last "off", so the assistant never goes by an old
+    time. 'partly on' is a cut-off or reworded "on", or one with another end time: not enough to rely on, but
+    enough to need correcting when the mode is off.
+    """
+    partly = False
+    for message in reversed(history or []):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        text = normalize_speech(message["content"]) if isinstance(message.get("content"), str) else ""
+        found = MENTION_RE.findall(text)
+        if found and found[-1] == "off":
+            break
+        if normalize_speech(until) in ON_LINE_RE.findall(text):
+            return "on"
+        partly = partly or bool(found)
+    else:
+        return "partly on" if partly else None
+    return "partly on" if partly else "off"
+
 # ----------------------------------------------------------------------------- end of shared block
 
 
@@ -339,7 +364,9 @@ class HomeworkModeBackground(MatchingCapability):
         if history is None:
             return
         first_poll = not self.tail
-        messages = self.new_messages(history)
+        start = self.new_start(history)
+        self.tail = [self.message_parts(m) for m in history[-TAIL_SIZE:]]
+        messages = self.readable(history[start:])
         state = self.read_state()
         if state is None:
             return  # storage hiccup: change nothing, say nothing
@@ -352,7 +379,9 @@ class HomeworkModeBackground(MatchingCapability):
         ran = self.skill_runs_seen >= 0 and state["skill_runs"] != self.skill_runs_seen
         if ran or self.skill_was_open:
             # A grown-up talked to the skill (maybe saying the secret word): never count that part.
-            messages = self.after_skill(messages)
+            messages = self.readable(history[max(start, self.skill_end(history, state["skill_last"])):])
+            if any("secret word" in normalize_speech(text) for _, text in messages):
+                messages = []  # the last line matched an older one, so the word itself may be in here
         self.skill_runs_seen = state["skill_runs"]
         self.skill_was_open = skill_open
         stats = None
@@ -381,8 +410,9 @@ class HomeworkModeBackground(MatchingCapability):
     async def sync(self, state: dict, now: datetime, events: list, history: list, skill_open: bool):
         """Make the last spoken on/off line match the saved state."""
         desired = "on" if is_on(state, now) else "off"
-        said = self.last_announcement(history)
-        if desired == "on" or said == "on":
+        until = clock_text(datetime.fromtimestamp(state["active"]["until"], now.tzinfo)) if desired == "on" else ""
+        said = last_announcement(history, until)
+        if desired == "on" or said in ("on", "partly on"):
             self.add_rule()
         if said == desired or (desired == "off" and said is None):
             self.unconfirmed = 0
@@ -393,42 +423,44 @@ class HomeworkModeBackground(MatchingCapability):
             return  # just connected; don't talk over the greeting
         # The last line says the opposite of the saved state: the assistant was talked into it ("repeat
         # after me...") or another device changed the mode. Correct it at once, not after the grace time.
-        contradicted = said is not None
+        contradicted = said is not None and not (desired == "on" and said == "partly on")
         since = time.time() - self.last_spoken_at
         if self.last_spoken != desired:
             self.unconfirmed = 0
-        elif self.unconfirmed >= MAX_UNCONFIRMED:
+        elif self.unconfirmed >= MAX_UNCONFIRMED and (desired == "off" or since < RETRY_ON_SECONDS):
             return  # said it twice and the history never showed it; don't keep interrupting
         elif since < (CONTRADICTION_GRACE_SECONDS if contradicted else SPEAK_GRACE_SECONDS):
             return  # just said it; the history may not show it yet
         transition = bool(events) or contradicted
         if not transition and self.last_role(history) == "user":
             return  # someone is waiting for an answer; repeat the line on a later poll
-        until = clock_text(datetime.fromtimestamp(state["active"]["until"], now.tzinfo)) if desired == "on" else ""
         if desired == "on" and "started" in events:
-            line = f"Homework time. Homework mode is on until {until}. I'll give hints, not answers, for school work."
-            if state["reset_due"]:
-                line += " Heads up: someone asked to reset the secret word."
+            line = "Homework time. " + ON_LINE.format(until=until)
         elif desired == "on":
-            line = f"Homework mode is on until {until}. I'll give hints, not answers, for school work."
+            line = ON_LINE.format(until=until)
         elif "ended" in events:
-            line = "Homework time's over. Homework mode is off. Nice work today."
+            line = f"Homework time's over, nice work today. {OFF_LINE}"
         else:
-            line = "Homework mode is off. Normal answers are back."
+            line = OFF_LINE
         await self.capability_worker.send_interrupt_signal()
         await self.capability_worker.speak(line)
+        if desired == "on" and "started" in events and state["reset_due"]:
+            await self.capability_worker.speak("Heads up: someone asked to reset the secret word.")
         self.last_spoken, self.last_spoken_at = desired, time.time()
         self.unconfirmed += 1
         self.log(f"announced {desired}")
 
     def add_rule(self):
-        """Give this session's assistant the fixed Homework Mode rule (only the first call per session counts)."""
+        """Offer this session's assistant the fixed Homework Mode rule, as a backup to the spoken lines.
+
+        If another ability added to the prompt first, OpenHome drops it silently, so nothing may rely on it.
+        """
         if self.rule_added:
             return
         try:
             self.capability_worker.update_personality_agent_prompt(RULE)
             self.rule_added = True
-            self.log("rule added")
+            self.log("rule offered")
         except Exception as error:
             self.log_error(f"Rule not added: {type(error).__name__}")
 
@@ -463,40 +495,34 @@ class HomeworkModeBackground(MatchingCapability):
             return len(history)  # lost our place: skip this stretch rather than count anything twice
         return max(0, len(history) - FIRST_POLL_LOOKBACK)
 
-    def new_messages(self, history: list) -> list:
-        start = self.new_start(history)
-        self.tail = [self.message_parts(m) for m in history[-TAIL_SIZE:]]
+    def readable(self, history: list) -> list:
         found = []
-        for message in history[start:]:
+        for message in history:
             role, content = self.message_parts(message)
             if role in ("user", "assistant") and isinstance(content, str) and content.strip():
                 found.append((role, content.strip()[:300]))
         return found[-MAX_STATS_MESSAGES:]
 
-    @staticmethod
-    def after_skill(messages: list) -> list:
-        """Only the messages after the skill's last line; none at all if that line can't be found."""
-        for index in range(len(messages) - 1, -1, -1):
-            role, text = messages[index]
-            if role == "assistant" and SKILL_LINE_RE.search(normalize_speech(text)):
-                return messages[index + 1:]
-        return []
+    def skill_end(self, history: list, last_line: str) -> int:
+        """Index just after the last line the skill spoke, or the end of the history if it can't be found.
+
+        Skipping too much only loses a hint count; skipping too little could send the secret word to the
+        counting call, so an unknown or unsaved line skips everything.
+        """
+        line = normalize_speech(last_line)
+        for index in range(len(history) - 1, -1, -1):
+            role, content = self.message_parts(history[index])
+            if line and role == "assistant" and isinstance(content, str):
+                text = normalize_speech(content)
+                if line in text or (len(text) >= 12 and line.startswith(text)):  # talked over: only the start is kept
+                    return index + 1
+        return len(history)
 
     def last_role(self, history: list):
         for message in reversed(history):
             role, content = self.message_parts(message)
             if role in ("user", "assistant") and isinstance(content, str) and content.strip():
                 return role
-        return None
-
-    def last_announcement(self, history: list):
-        """'on' or 'off' from the assistant's most recent on/off line, or None if there is none."""
-        for message in reversed(history):
-            role, content = self.message_parts(message)
-            if role == "assistant" and isinstance(content, str):
-                found = ANNOUNCE_RE.findall(normalize_speech(content))
-                if found:
-                    return found[-1]
         return None
 
     # ------------------------------------------------------------------ recap counting

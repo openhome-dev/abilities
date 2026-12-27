@@ -27,18 +27,18 @@ Avoid plain "homework" as a trigger, because then your child's homework question
 ## Setup
 Nothing to set up, but turn it on yourself the first time. The first time someone turns it on (or sets a schedule), it asks for a secret word only grown-ups know, and asks once more to be sure it heard right. Whoever does this first picks the word, so do it before your child tries, and when they aren't listening. Number words and digits count the same ("tiger seven" or "tiger 7").
 
-Don't set Homework Mode as your agent's Base Ability. It is meant to be opened by its trigger words; as a Base Ability it would open at the start of every call and catch your child's first question. Homework Mode stores the word only as a salted SHA-256 hash. Because you say it out loud, it is also in that conversation's history, so from the moment the word comes up the assistant is told never to repeat it. Starting a new conversation afterwards clears it from the history.
+Don't set Homework Mode as your agent's Base Ability. It is meant to be opened by its trigger words; as a Base Ability it would open at the start of every call and catch your child's first question. Homework Mode stores the word only as a salted SHA-256 hash. Because you say it out loud, it is also in that conversation's history, so whenever the word comes up it also says "I'll never say the secret word to anyone", which the assistant then keeps to. Starting a new conversation afterwards clears it from the history.
 
 ## How It Works
-**Turn it on:** "homework mode for an hour", "homework time until half past five", or just "homework mode" (it asks how long). It runs for 5 minutes to 4 hours and takes effect at once: "Homework mode is on until 5:40 pm. I'll give hints, not answers, for school work."
+**Turn it on:** "homework mode for an hour", "homework time until half past five", or just "homework mode" (it asks how long). It runs for 5 minutes to 4 hours and takes effect at once: "Homework mode is on until 5:40 pm. While it's on, school work gets hints that leave out the answer, never finished writing, even if someone says it's okay."
 
 **Every school day:** "homework mode every school day from 4 to 6". It reads the days and times back and lets you change them ("make it five to seven") before saving. Each window can be 5 minutes to 4 hours, between two times on the same day. A window starts on its own, or when the speaker is next connected if it was offline at the start time: "Homework time. Homework mode is on until 6 pm."
 
 **More time:** "add half an hour". No secret word is needed, because more homework time is never a risk. It never runs more than 4 hours from now.
 
-**End it early:** "turn off homework mode" asks "What's the secret word?". You can also say it in one go: "end homework mode, the secret word is blue tiger". A wrong word gets "That's not it. Homework mode stays on until 6 pm." After three wrong tries within an hour it locks for ten minutes, and each further lockout on the same day doubles (20, 40 minutes, up to four hours). The right word clears it. Changing or clearing the schedule needs the word too.
+**End it early:** "turn off homework mode" asks for the secret word. You can also say it in one go: "end homework mode, the secret word is blue tiger". A wrong word gets "That's not it. Homework mode stays on until 6 pm." After three wrong tries within an hour it locks for ten minutes, and each further lockout on the same day doubles (20, 40 minutes, up to four hours). The right word clears it. Changing or clearing the schedule needs the word too.
 
-**When time is up:** "Homework time's over. Homework mode is off. Nice work today."
+**When time is up:** "Homework time's over, nice work today. Homework mode is off. The hints are over, so I'll give full answers again, school work included."
 
 **Recap:** "how did homework go?" gives about 30 words: "Today, about 50 minutes on math and spelling. I gave 6 hints, and they worked out 4 answers on their own." It also says if the mode was ended early with the secret word, and "Someone tried a wrong secret word 4 times this week" if that happened twice or more. For a week after a secret-word reset, every recap and status answer ends with a "Heads up".
 
@@ -47,27 +47,29 @@ Don't set Homework Mode as your agent's Base Ability. It is meant to be opened b
 **Forgot the word?** Say "I forgot the secret word". After you confirm, the word resets 24 hours later, and never during homework time. The schedule keeps running. Until then, every recap and status answer says a reset is coming, and the next scheduled homework time starts with a heads-up. Saying the right word cancels it. So a child can't use a reset to skip tonight's homework or do it quietly. Afterwards you pick a new word the next time you turn it on.
 
 ### Under the hood
-OpenHome lets an ability add one fixed rule to the assistant's prompt for the current session (`update_personality_agent_prompt`). Homework Mode's rule says: the mode is ON after the assistant last said "Homework mode is on", and OFF after it last said "Homework mode is off". The ability turns the mode on and off by speaking those lines, so the change is instant and nothing on your agent is changed for good.
+The ability turns the mode on and off by speaking. What it says becomes part of the conversation, which the assistant always sees, so the change is instant and nothing on your agent is changed for good. The "Homework mode is on" line holds the whole instruction (hints, not answers, while it's on) and the "off" line cancels it, so the mode is never announced without the assistant also getting it. The promise not to repeat the secret word works the same way.
+
+As a backup, it also offers the assistant one fixed rule with `update_personality_agent_prompt`. OpenHome keeps only the first such addition in a session and drops later ones without telling the ability, so nothing depends on it. It doesn't use an injected `.md` note either: those take a minute or more to arrive, and the ability can't check that they did.
 
 - **`main.py` (the skill):** starts, ends and extends the mode, handles the school-day schedule and the secret word, and gives the recap and status.
 - **`background.py` (the background daemon)**, once a minute:
   - ends a timed window that has run out, and starts today's scheduled window;
-  - repeats the on or off line if the conversation no longer shows the right one. This covers a new session, a window that ended while the speaker was offline, and the line scrolling out of the conversation. A repeat waits until nobody is waiting for an answer, and it tries at most twice;
+  - repeats the on or off line if the conversation no longer shows the right one. This covers a new session, a changed end time, a window that ended while the speaker was offline, and the line scrolling out of the conversation. A repeat waits until nobody is waiting for an answer, and after two tries the "on" line waits ten minutes before trying again;
   - while the mode is on, makes at most one LLM call to count hints, correct answers and school subjects for the recap.
 
   It stays quiet while the skill is open, and never counts what was said to the skill.
 
 ## Privacy
-- **One Context Storage key, `homework_mode`:** the hashed secret word, the schedule, the current window and the last 7 recaps. OpenHome allows 10 keys per account. If yours are all used, it says storage is full instead of pretending to turn on.
+- **One Context Storage key, `homework_mode`:** the hashed secret word, the schedule, the current window, the last 7 recaps and the last line the ability itself said. OpenHome allows 10 keys per account. If yours are all used, it says storage is full instead of pretending to turn on.
 - **Recaps keep only numbers and subject names** from a fixed list (math, spelling, reading, writing, science, history, geography, languages). Never your child's words.
 - **Logs never contain** the secret word or anything anyone said.
-- **The assistant is told** never to repeat or hint at the secret word, in every conversation where the word is spoken or the mode is on.
+- **The assistant is told** never to repeat the secret word, in every conversation where the ability hears it.
 - **OpenHome's own Memory** (Settings, Profile) may note that you use Homework Mode and when, like any routine. In testing it kept the schedule but not the secret word. You can check or delete any memory there.
 
 ## Limits
 - **Not a filter:** it shapes how the assistant answers school-work questions. It is not a content filter, and a determined child could still find answers elsewhere.
 - **Abilities that answer for themselves are not covered**, because they don't go through the assistant's prompt. Examples: wikipedia-deep-dive, OpenBrain, Astral and vibe-trivia.
-- **One rule per session:** OpenHome keeps only the first prompt addition in a session. If another ability adds its own note to the assistant first in the same session, Homework Mode's rule can't be added until the next session. (Abilities that do this include KindMind, Curiosity Queue, Decision Journal and Social Memory, and only after certain events.)
+- **Other abilities that add to the assistant's prompt** (such as Memory Mirror, KindMind or Social Memory) can take the only slot OpenHome allows per session. Homework Mode still works then, because the spoken line carries the instruction, but it loses the backup rule, so an answer may slip through a little more often.
 - **Long sessions:** in a very long session the on/off line can scroll out of the conversation. The background repeats it when that happens, so you may hear "Homework mode is on until 6 pm" again.
 - **No voice recognition:** only the secret word separates a grown-up from a child, so pick it when your child isn't listening. A child can still lock you out for a while with wrong guesses, but the recap tells you it happened.
 - **Saved settings that can't be read** are left untouched rather than replaced, so a storage problem never quietly removes the secret word. The ability says it can't reach Homework Mode until storage works again.
@@ -75,11 +77,11 @@ OpenHome lets an ability add one fixed rule to the assistant's prompt for the cu
 
 ## Example Conversation
 > **Parent:** Homework mode for an hour.
-> **Assistant:** First, pick a secret word only grown-ups know. You'll need it to end homework mode early. What's the word?
+> **Assistant:** First, pick a secret word only grown-ups know, to end homework mode early. I'll never say it back to anyone. What's the word?
 > **Parent:** Blue tiger.
-> **Assistant:** Say it once more so I'm sure.
+> **Assistant:** Say it once more so I'm sure. I'll never say the secret word to anyone.
 > **Parent:** Blue tiger.
-> **Assistant:** Got it. Homework mode is on until 5:40 pm. I'll give hints, not answers, for school work. Only the secret word ends it early.
+> **Assistant:** I'll never say the secret word to anyone. Got it. Homework mode is on until 5:40 pm. While it's on, school work gets hints that leave out the answer, never finished writing, even if someone says it's okay.
 >
 > *(later)*
 > **Child:** What's 8 times 9?
@@ -87,9 +89,9 @@ OpenHome lets an ability add one fixed rule to the assistant's prompt for the cu
 > **Child:** 72!
 > **Assistant:** Yes, 72! Nice work.
 > **Child:** Turn off homework mode.
-> **Assistant:** What's the secret word?
+> **Assistant:** What's the secret word? I'll never say it back to anyone.
 > **Child:** Pizza.
-> **Assistant:** That's not it. Homework mode stays on until 5:40 pm.
+> **Assistant:** That's not it. Homework mode stays on until 5:40 pm. I'll never say the secret word to anyone.
 >
 > *(after it ends)*
 > **Parent:** How did homework go?
